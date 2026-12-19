@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Ricardinho Speak — Voz Superleve para Jogos</title>
   <link rel="icon" type="image/png" href="/assets/favicon.png?v=29" />
-  <link rel="stylesheet" href="/styles.css?v=30" />
+  <link rel="stylesheet" href="/styles.css?v=31" />
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -254,7 +254,7 @@
         <span id="telemetry-cpu" class="telemetry-item" title="Uso de CPU do sistema">CPU: --%</span>
         <span id="telemetry-ram" class="telemetry-item" title="Uso de Memória RAM">RAM: --</span>
       </div>
-      <span class="telemetry-brand">Ricardinho Speak v3.0.1</span>
+      <span class="telemetry-brand">Ricardinho Speak v3.1.0</span>
     </footer>
   </div>
 
@@ -281,21 +281,73 @@
         </div>
       </div>
 
-      <div class="segmented-control" style="margin-bottom: 12px;">
+      <div id="auth-tabs-bar" class="segmented-control" style="margin-bottom: 12px;">
         <button type="button" class="seg-btn active" data-auth-tab="login">Entrar</button>
         <button type="button" class="seg-btn" data-auth-tab="register">Criar Conta</button>
       </div>
 
       <form id="form-connect" class="form-stack">
         <label class="field">
-          <span>Usuário</span>
-          <input id="input-username" type="text" minlength="3" maxlength="24" required placeholder="Ex: Joaozinho" autocomplete="username" autofocus />
+          <span id="label-username">Usuário ou E-mail</span>
+          <input id="input-username" type="text" minlength="3" maxlength="254" required placeholder="Ex: joaozinho ou seu@email.com" autocomplete="username" autofocus />
+          <small id="hint-username" class="field-hint hidden">Usado apenas para entrar na conta (não aparece para outros na sala).</small>
         </label>
+
+        <div id="register-identity-fields" class="form-stack hidden">
+          <label class="field">
+            <span>Apelido no servidor (Nick)</span>
+            <input id="input-register-nickname" type="text" minlength="2" maxlength="24" placeholder="Como você aparece nas salas (ex: Ricardinho)" autocomplete="nickname" />
+            <small class="field-hint">Na sala aparece só o apelido; no seu perfil gera um código aleatório <strong>#0000</strong>.</small>
+          </label>
+
+          <label class="field">
+            <span>E-mail (obrigatório para confirmação)</span>
+            <input id="input-register-email" type="email" maxlength="254" placeholder="seu@email.com" autocomplete="email" />
+            <small class="field-hint">Enviaremos um código de 6 dígitos para confirmar seu cadastro.</small>
+          </label>
+        </div>
 
         <label class="field">
           <span>Senha</span>
-          <input id="input-password" type="password" minlength="4" maxlength="64" required placeholder="Mínimo 4 caracteres" autocomplete="current-password" />
+          <div class="password-input-wrap">
+            <input id="input-password" type="password" minlength="4" maxlength="64" required placeholder="Sua senha" autocomplete="current-password" />
+            <button type="button" class="btn-pass-eye" data-toggle-password="input-password" aria-label="Mostrar ou ocultar senha" title="Mostrar / ocultar senha">
+              <svg class="eye-open" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+              <svg class="eye-closed hidden" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>
+            </button>
+          </div>
         </label>
+
+        <div id="register-password-extras" class="form-stack hidden">
+          <div id="password-strength-box" class="pass-strength-box">
+            <div class="row-between">
+              <span class="muted-text" style="font-size: 11px;">Força da senha</span>
+              <span id="pass-strength-label" class="pass-strength-label">Digite uma senha forte</span>
+            </div>
+            <div class="pass-strength-track">
+              <div id="pass-strength-fill" class="pass-strength-fill"></div>
+            </div>
+            <div class="pass-rules-grid">
+              <span class="pass-rule" data-pass-rule="len">8+ caracteres</span>
+              <span class="pass-rule" data-pass-rule="upper">Letra maiúscula</span>
+              <span class="pass-rule" data-pass-rule="lower">Letra minúscula</span>
+              <span class="pass-rule" data-pass-rule="num">Número</span>
+              <span class="pass-rule" data-pass-rule="sym">Símbolo (!@#...)</span>
+            </div>
+          </div>
+
+          <label class="field">
+            <span>Confirmar senha</span>
+            <div class="password-input-wrap">
+              <input id="input-password-confirm" type="password" maxlength="64" placeholder="Repita sua senha" autocomplete="new-password" />
+              <button type="button" class="btn-pass-eye" data-toggle-password="input-password-confirm" aria-label="Mostrar ou ocultar confirmação de senha" title="Mostrar / ocultar senha">
+                <svg class="eye-open" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+                <svg class="eye-closed hidden" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>
+              </button>
+            </div>
+            <small id="password-confirm-hint" class="field-hint hidden"></small>
+          </label>
+        </div>
 
         <div id="register-extra-fields" class="form-stack hidden">
           <label class="field">
@@ -347,6 +399,45 @@
           <button type="submit" id="btn-auth-submit" class="btn-primary btn-full">Entrar no Servidor</button>
         </div>
       </form>
+
+      <!-- Etapa 2 do Cadastro: Código de Confirmação por E-mail -->
+      <div id="register-verify-panel" class="verify-panel hidden">
+        <div class="verify-panel-head">
+          <div class="verify-icon">✉️</div>
+          <h3>Confirme seu e-mail</h3>
+          <p class="muted-text" style="font-size: 12.5px;">
+            Enviamos um código de 6 dígitos para <strong id="verify-email-display">seu@email.com</strong>.
+            Verifique também a pasta de Spam.
+          </p>
+        </div>
+
+        <form id="form-verify-email" class="form-stack">
+          <label class="field">
+            <span>Código de confirmação (6 dígitos)</span>
+            <input
+              id="input-verify-code"
+              class="verify-code-input"
+              type="text"
+              inputmode="numeric"
+              maxlength="6"
+              placeholder="000000"
+              autocomplete="one-time-code"
+              required
+            />
+          </label>
+
+          <p id="verify-error" class="error-text hidden"></p>
+
+          <div class="modal-actions">
+            <button type="submit" id="btn-verify-submit" class="btn-primary btn-full">Confirmar e Criar Conta</button>
+          </div>
+
+          <div class="row-between" style="margin-top: 4px;">
+            <button type="button" id="btn-verify-back" class="btn-ghost btn-sm">← Corrigir dados</button>
+            <button type="button" id="btn-resend-code" class="btn-secondary btn-sm">Reenviar código</button>
+          </div>
+        </form>
+      </div>
     </div>
   </div>
 
@@ -867,10 +958,12 @@
           <div id="profile-avatar" class="avatar-circle lg">?</div>
           <div class="profile-hero-info">
             <div class="row-gap">
-              <strong id="profile-username">Usuário</strong>
+              <strong id="profile-username">Usuário</strong><span id="profile-tag" class="profile-discriminator hidden">#0000</span>
+              <button type="button" id="btn-copy-profile-tag" class="btn-icon-tiny hidden" title="Copiar Nick#0000">📋</button>
               <span id="profile-role-badge" class="mono-badge">Usuário</span>
             </div>
-            <span id="profile-login-handle" class="muted-text hidden">Login: @usuario</span>
+            <span id="profile-login-handle" class="muted-text">Login: @usuario</span>
+            <span id="profile-email-info" class="muted-text hidden"></span>
             <span id="profile-created-at" class="muted-text">Membro</span>
           </div>
         </div>
@@ -886,29 +979,49 @@
           </div>
           <div class="row-between">
             <span class="muted-text">Versão</span>
-            <span class="mono-badge">v3.0.1</span>
+            <span class="mono-badge">v3.1.0</span>
           </div>
         </div>
 
         <form id="form-change-nickname" class="panel-box form-stack">
-          <strong style="font-size: 12.5px;">Alterar meu nick</strong>
+          <strong style="font-size: 12.5px;">Alterar meu apelido (Nick no servidor)</strong>
           <div class="nick-edit-grid">
-            <input id="input-new-nickname" type="text" minlength="2" maxlength="24" placeholder="Seu nick de exibição (2–24 caracteres)" required />
-            <button type="submit" class="btn-primary btn-sm">Salvar nick</button>
+            <input id="input-new-nickname" type="text" minlength="2" maxlength="24" placeholder="Seu apelido nas salas (2–24 caracteres)" required />
+            <button type="submit" class="btn-primary btn-sm">Salvar apelido</button>
           </div>
           <p id="change-nick-error" class="error-text hidden"></p>
           <div class="row-between">
-            <span class="hint-text">Seu login de acesso continua o mesmo; o nick aparece nas salas e no chat.</span>
+            <span class="hint-text">Na sala aparece só o apelido; no perfil fica seu código <strong>#0000</strong>. Seu login não muda.</span>
             <button type="button" id="btn-reset-nickname" class="btn-ghost btn-sm hidden">Usar login</button>
           </div>
         </form>
 
         <form id="form-change-password" class="panel-box form-stack">
           <strong style="font-size: 12.5px;">Alterar minha senha</strong>
-          <div class="grid-2">
+          <div class="password-input-wrap">
             <input id="input-current-pass" type="password" minlength="4" maxlength="64" placeholder="Senha atual" required />
-            <input id="input-new-pass" type="password" minlength="4" maxlength="64" placeholder="Nova senha" required />
+            <button type="button" class="btn-pass-eye" data-toggle-password="input-current-pass" aria-label="Mostrar senha atual" title="Mostrar / ocultar senha">
+              <svg class="eye-open" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+              <svg class="eye-closed hidden" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>
+            </button>
           </div>
+          <div class="grid-2">
+            <div class="password-input-wrap">
+              <input id="input-new-pass" type="password" minlength="8" maxlength="64" placeholder="Nova senha forte" required />
+              <button type="button" class="btn-pass-eye" data-toggle-password="input-new-pass" aria-label="Mostrar nova senha" title="Mostrar / ocultar senha">
+                <svg class="eye-open" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+                <svg class="eye-closed hidden" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>
+              </button>
+            </div>
+            <div class="password-input-wrap">
+              <input id="input-new-pass-confirm" type="password" minlength="8" maxlength="64" placeholder="Confirmar nova senha" required />
+              <button type="button" class="btn-pass-eye" data-toggle-password="input-new-pass-confirm" aria-label="Mostrar confirmação" title="Mostrar / ocultar senha">
+                <svg class="eye-open" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+                <svg class="eye-closed hidden" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>
+              </button>
+            </div>
+          </div>
+          <span class="hint-text">Mínimo 8 caracteres com maiúscula, minúscula, número e símbolo.</span>
           <p id="change-pass-error" class="error-text hidden"></p>
           <div class="row-between">
             <button type="button" id="btn-check-updates" class="btn-ghost btn-sm hidden">Verificar atualizações</button>
@@ -959,7 +1072,7 @@
             <strong style="font-size: 12.5px;">Criar nova conta direto no banco de dados (Dono do App)</strong>
             <div class="admin-create-grid">
               <input id="admin-new-username" type="text" minlength="3" maxlength="24" placeholder="Usuário" required />
-              <input id="admin-new-password" type="password" minlength="4" maxlength="64" placeholder="Senha" required />
+              <input id="admin-new-password" type="password" minlength="8" maxlength="64" placeholder="Senha forte (8+)" required />
               <select id="admin-new-role">
                 <option value="user">Usuário</option>
                 <option value="mod">Moderador</option>
@@ -1196,9 +1309,12 @@
   <!-- Menu de Contexto (Botão Direito) -->
   <div id="context-menu" class="context-menu hidden" role="menu"></div>
 
+  <!-- Mini-Visualização de Perfil (Duplo Clique em Usuário) -->
+  <div id="user-mini-profile" class="mini-profile-card hidden" role="dialog" aria-label="Perfil do usuário"></div>
+
   <!-- Toast de Notificação -->
   <div id="toast" class="toast hidden" role="status"></div>
 
-  <script type="module" src="/js/app.js?v=30"></script>
+  <script type="module" src="/js/app.js?v=31"></script>
 </body>
 </html>

@@ -1,7 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import WebSocket from 'ws';
-import { createOpenSpeakServer } from '../server/index.js';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createOpenSpeakServer as createRealOpenSpeakServer } from '../server/index.js';
+
+// Mantém os testes legados (v1–v2.9) usando cadastro direto com senhas curtas;
+// o teste v3.1 abaixo valida o comportamento real de produção (e-mail + código + senha forte).
+function createOpenSpeakServer(overrides = {}) {
+  return createRealOpenSpeakServer({
+    requireEmailVerification: false,
+    strongPasswords: false,
+    ...overrides
+  });
+}
 
 async function registerUser(baseUrl, { username, password = '1234', adminToken = '', inviteCode = '' }) {
   const res = await fetch(`${baseUrl}/api/auth/register`, {
@@ -1231,4 +1244,177 @@ test('Ricardinho Speak v2.9: edição completa dos dados do servidor (nome, íco
   extra.send({ type: 'join-channel', channelId: lobbyCh.id });
   const fullErr = await extra.waitFor((m) => m.type === 'error' && m.code === 'CHANNEL_FULL');
   assert.equal(fullErr.code, 'CHANNEL_FULL');
+});
+
+test('Ricardinho Speak v3.1: confirmação de e-mail por código, senha forte, login vs apelido#0000 e contas antigas preservadas', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ricardinho-v31-'));
+  const usersFile = path.join(tmpDir, 'users.json');
+
+  // 1. Cria uma conta legada (sem e-mail, senha curta "1234", sem código #0000) usando o modo antigo
+  {
+    const legacyApp = createOpenSpeakServer({
+      port: 0,
+      host: '127.0.0.1',
+      adminToken: 'v31-admin',
+      usersFilePath: usersFile
+    });
+    const { url } = await legacyApp.start();
+    const legReg = await registerUser(url, { username: 'ContaAntiga', password: '1234' });
+    assert.equal(legReg.ok, true);
+    await legacyApp.close();
+    // Remove discriminator do JSON para simular um banco de dados anterior à v3.1
+    const raw = JSON.parse(fs.readFileSync(usersFile, 'utf-8'));
+    delete raw.users[0].discriminator;
+    fs.writeFileSync(usersFile, JSON.stringify(raw, null, 2), 'utf-8');
+  }
+
+  // 2. Inicia o servidor REAL de produção (requireEmailVerification: true, strongPasswords: true)
+  const sentEmails = [];
+  const mockMailer = {
+    configured: true,
+    provider: 'mock',
+    async send(msg) {
+      sentEmails.push(msg);
+      return true;
+    }
+  };
+
+  const app = createRealOpenSpeakServer({
+    port: 0,
+    host: '127.0.0.1',
+    adminToken: 'v31-admin',
+    usersFilePath: usersFile,
+    mailer: mockMailer
+  });
+  const { port, url } = await app.start();
+  const wsUrl = `ws://127.0.0.1:${port}/ws`;
+  t.after(async () => {
+    await app.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  // 3. /api/health anuncia verificação de e-mail e senha forte ativas
+  const health = await (await fetch(`${url}/api/health`)).json();
+  assert.equal(health.emailVerification, true);
+  assert.equal(health.strongPasswords, true);
+
+  // 4. Conta antiga continua fazendo login normalmente com "1234" e ganhou código #0000 automático
+  const oldLogin = await loginUser(url, { username: 'ContaAntiga', password: '1234' });
+  assert.equal(oldLogin.ok, true);
+  assert.equal(oldLogin.user.username, 'ContaAntiga');
+  assert.match(oldLogin.user.tag, /^\d{4}$/);
+
+  // 5. Cadastro direto /api/auth/register é bloqueado quando verificação de e-mail está ativa
+  const directReg = await registerUser(url, { username: 'Direto', password: 'SenhaForte!99' });
+  assert.equal(directReg.ok, false);
+  assert.equal(directReg.code, 'EMAIL_VERIFICATION_REQUIRED');
+
+  const postJson = async (endpoint, body) => {
+    const res = await fetch(`${url}${endpoint}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+    return { status: res.status, ...(await res.json()) };
+  };
+
+  // 6. Validações de senha fraca, confirmação divergente e e-mail inválido
+  const weakRes = await postJson('/api/auth/register/start', {
+    username: 'ricardo.login',
+    nickname: 'Ricardinho',
+    email: 'ricardo@exemplo.com',
+    password: 'fraca',
+    confirmPassword: 'fraca'
+  });
+  assert.equal(weakRes.ok, false);
+  assert.equal(weakRes.code, 'WEAK_PASSWORD');
+
+  const mismatchRes = await postJson('/api/auth/register/start', {
+    username: 'ricardo.login',
+    nickname: 'Ricardinho',
+    email: 'ricardo@exemplo.com',
+    password: 'SenhaForte!99',
+    confirmPassword: 'OutraSenha!99'
+  });
+  assert.equal(mismatchRes.ok, false);
+  assert.equal(mismatchRes.code, 'PASSWORD_MISMATCH');
+
+  const badEmailRes = await postJson('/api/auth/register/start', {
+    username: 'ricardo.login',
+    nickname: 'Ricardinho',
+    email: 'invalido',
+    password: 'SenhaForte!99',
+    confirmPassword: 'SenhaForte!99'
+  });
+  assert.equal(badEmailRes.ok, false);
+  assert.equal(badEmailRes.code, 'INVALID_EMAIL');
+
+  // 7. Etapa 1 válida envia código de 6 dígitos para o e-mail
+  const startRes = await postJson('/api/auth/register/start', {
+    username: 'ricardo.login',
+    nickname: 'Ricardinho',
+    email: 'ricardo@exemplo.com',
+    password: 'SenhaForte!99',
+    confirmPassword: 'SenhaForte!99'
+  });
+  assert.equal(startRes.ok, true);
+  assert.equal(startRes.pending, true);
+  assert.equal(sentEmails.length, 1);
+  assert.equal(sentEmails[0].to, 'ricardo@exemplo.com');
+  const codeMatch = sentEmails[0].text.match(/\b(\d{6})\b/);
+  assert.ok(codeMatch, 'E-mail deve conter o código de 6 dígitos');
+  const verificationCode = codeMatch[1];
+
+  // 8. Código errado é rejeitado; código correto cria a conta com apelido separado do login + #0000
+  const wrongCode = await postJson('/api/auth/register/verify', {
+    email: 'ricardo@exemplo.com',
+    code: verificationCode === '000000' ? '111111' : '000000'
+  });
+  assert.equal(wrongCode.ok, false);
+  assert.equal(wrongCode.code, 'INVALID_CODE');
+
+  const verified = await postJson('/api/auth/register/verify', {
+    email: 'ricardo@exemplo.com',
+    code: verificationCode
+  });
+  assert.equal(verified.status, 201);
+  assert.equal(verified.ok, true);
+  assert.equal(verified.user.username, 'ricardo.login');
+  assert.equal(verified.user.nickname, 'Ricardinho');
+  assert.match(verified.user.tag, /^\d{4}$/);
+
+  // 9. Login funciona tanto pelo nome de usuário quanto pelo e-mail
+  const loginByEmail = await loginUser(url, { username: 'ricardo@exemplo.com', password: 'SenhaForte!99' });
+  assert.equal(loginByEmail.ok, true);
+  assert.equal(loginByEmail.user.username, 'ricardo.login');
+
+  // 10. WebSocket entrega nickname resumido, tag #0000 e memberSince para a minivisualização de perfil
+  const c1 = await createClient(wsUrl);
+  const c2 = await createClient(wsUrl);
+  t.after(async () => {
+    await c1.close();
+    await c2.close();
+  });
+
+  c1.send({ type: 'hello', token: verified.token });
+  const w1 = await c1.waitFor((m) => m.type === 'welcome');
+  assert.equal(w1.username, 'ricardo.login');
+  assert.equal(w1.nickname, 'Ricardinho');
+  assert.equal(w1.tag, verified.user.tag);
+  assert.equal(w1.email, 'ricardo@exemplo.com');
+
+  c1.send({ type: 'create-server', name: 'Grupo Perfil' });
+  const srvSw = await c1.waitFor((m) => m.type === 'server-switched');
+  const lobby = srvSw.state.channels.find((c) => !c.isCategory);
+
+  c1.send({ type: 'join-channel', channelId: lobby.id });
+  await c1.waitFor((m) => m.type === 'channel-joined' && m.channelId === lobby.id);
+
+  c2.send({ type: 'hello', token: oldLogin.token, inviteCode: srvSw.activeServer.inviteCode });
+  const w2 = await c2.waitFor((m) => m.type === 'welcome' && m.activeServerId === srvSw.activeServerId);
+  const roomInState = w2.state.channels.find((c) => c.id === lobby.id);
+  const ricardoInRoom = roomInState.users.find((u) => u.nickname === 'Ricardinho');
+  assert.ok(ricardoInRoom, 'Usuário deve aparecer na sala pelo apelido resumido');
+  assert.equal(ricardoInRoom.tag, verified.user.tag);
+  assert.ok(typeof ricardoInRoom.memberSince === 'number' && ricardoInRoom.memberSince > 0);
 });

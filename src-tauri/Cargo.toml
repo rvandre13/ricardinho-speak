@@ -1,6 +1,6 @@
 [package]
 name = "open-speak-desktop"
-version = "3.0.2"
+version = "3.1.0"
 description = "Ricardinho Speak Desktop — Comunicador de voz superleve para jogos com Push-to-Talk global, System Tray, instância única, compartilhamento de tela nativo estilo Discord (WASAPI sem eco) e auto-updater"
 edition = "2021"
 

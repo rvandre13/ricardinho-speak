@@ -15,6 +15,8 @@ import {
 } from './userStore.js';
 import { TtsService, NEURAL_VOICES } from './ttsService.js';
 import { MediaStore } from './mediaStore.js';
+import { createMailer, buildVerificationEmail } from './mailer.js';
+import { PendingRegistrations, maskEmail } from './registration.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -153,6 +155,16 @@ export function loadConfig(configPath = DEFAULT_CONFIG_PATH) {
         ? { username: process.env.ADMIN_USERNAME, password: process.env.ADMIN_PASSWORD }
         : fileConfig.bootstrapAdmin || null,
     maxUsersPerChannel: fileConfig.maxUsersPerChannel ?? 16,
+    // Cadastro exige e-mail + código de confirmação (desative com REQUIRE_EMAIL_VERIFICATION=false)
+    requireEmailVerification:
+      process.env.REQUIRE_EMAIL_VERIFICATION !== undefined
+        ? process.env.REQUIRE_EMAIL_VERIFICATION !== 'false'
+        : fileConfig.requireEmailVerification !== false,
+    // Política de senha forte (desative com STRONG_PASSWORDS=false)
+    strongPasswords:
+      process.env.STRONG_PASSWORDS !== undefined
+        ? process.env.STRONG_PASSWORDS !== 'false'
+        : fileConfig.strongPasswords !== false,
     tls: fileConfig.tls || { enabled: false, certPath: '', keyPath: '' },
     iceServers,
     defaultChannels: fileConfig.defaultChannels
@@ -175,8 +187,37 @@ export function createOpenSpeakServer(overrides = {}) {
     adminToken: config.adminToken,
     inviteCode: config.inviteCode,
     bootstrapAdmin: config.bootstrapAdmin,
-    defaultServerName: config.serverName
+    defaultServerName: config.serverName,
+    strongPasswords: config.strongPasswords !== false
   });
+  const mailer = overrides.mailer || createMailer();
+  const pendingRegistrations = new PendingRegistrations();
+  const failedLogins = new Map(); // ip -> [timestamps]
+  const isLoginThrottled = (ip) => {
+    const now = Date.now();
+    const hits = (failedLogins.get(ip) || []).filter((t) => now - t < 15 * 60 * 1000);
+    failedLogins.set(ip, hits);
+    return hits.length >= 10;
+  };
+  const registerFailedLogin = (ip) => {
+    const hits = failedLogins.get(ip) || [];
+    hits.push(Date.now());
+    failedLogins.set(ip, hits);
+  };
+
+  async function sendVerificationCode(email, code, nickname) {
+    const mail = buildVerificationEmail({ code, nickname, minutes: 10 });
+    if (mailer.configured) {
+      await mailer.send({ to: email, ...mail });
+      return true;
+    }
+    // Sem provedor configurado: em produção (Render) bloqueia; localmente mostra o código no console
+    if (process.env.RENDER) {
+      throw Object.assign(new Error('EMAIL_NOT_CONFIGURED'), { code: 'EMAIL_NOT_CONFIGURED' });
+    }
+    console.log(`📧 [DEV] Código de confirmação para ${email}: ${code}`);
+    return true;
+  }
   const ttsService = new TtsService();
   const mediaDirPath =
     overrides.mediaDirPath !== undefined
@@ -210,6 +251,8 @@ export function createOpenSpeakServer(overrides = {}) {
         serverName: config.serverName,
         authRequired: true,
         requireInviteCode: Boolean(config.inviteCode),
+        emailVerification: config.requireEmailVerification !== false,
+        strongPasswords: config.strongPasswords !== false,
         storageType: userStore.storageType,
         users: roomManager.users.size,
         channels: state.channels.length,
@@ -449,10 +492,20 @@ export function createOpenSpeakServer(overrides = {}) {
     }
 
     if (reqUrl.pathname === '/api/auth/register' && req.method === 'POST') {
+      if (config.requireEmailVerification !== false) {
+        sendHttpJson(res, 400, {
+          ok: false,
+          code: 'EMAIL_VERIFICATION_REQUIRED',
+          error: 'Atualize o Ricardinho Speak para a versão mais recente: agora é necessário confirmar o e-mail para criar conta.'
+        });
+        return;
+      }
       try {
         const body = await readJsonBody(req);
         const result = await userStore.register({
           username: body.username,
+          nickname: body.nickname,
+          email: body.email,
           password: body.password,
           adminToken: body.adminToken,
           inviteCode: body.inviteCode
@@ -468,7 +521,150 @@ export function createOpenSpeakServer(overrides = {}) {
       return;
     }
 
+    // Etapa 1 do cadastro: valida os dados e envia o código de 6 dígitos para o e-mail
+    if (reqUrl.pathname === '/api/auth/register/start' && req.method === 'POST') {
+      const ip = extractClientIp(req);
+      try {
+        const body = await readJsonBody(req);
+        if (!pendingRegistrations.hitIp(ip, 8)) {
+          sendHttpJson(res, 429, {
+            ok: false,
+            code: 'RATE_LIMITED',
+            error: 'Muitas tentativas de cadastro. Aguarde alguns minutos.'
+          });
+          return;
+        }
+        const prep = userStore.prepareRegistration({
+          username: body.username,
+          nickname: body.nickname,
+          email: body.email,
+          password: body.password,
+          confirmPassword: body.confirmPassword,
+          adminToken: body.adminToken,
+          inviteCode: body.inviteCode,
+          requireEmail: true
+        });
+        if (!prep.ok) {
+          sendHttpJson(res, 400, prep);
+          return;
+        }
+        if (pendingRegistrations.isUsernameReserved(prep.key, prep.email)) {
+          sendHttpJson(res, 400, {
+            ok: false,
+            code: 'USERNAME_TAKEN',
+            error: 'Este nome de usuário está aguardando confirmação de outro cadastro.'
+          });
+          return;
+        }
+        const allowed = pendingRegistrations.canSend(prep.email);
+        if (!allowed.ok) {
+          sendHttpJson(res, 429, allowed);
+          return;
+        }
+        const code = pendingRegistrations.create(prep);
+        try {
+          await sendVerificationCode(prep.email, code, prep.nickname);
+        } catch (err) {
+          pendingRegistrations.byEmail.delete(prep.email);
+          if (err?.code === 'EMAIL_NOT_CONFIGURED') {
+            sendHttpJson(res, 503, {
+              ok: false,
+              code: 'EMAIL_NOT_CONFIGURED',
+              error: 'Cadastro temporariamente indisponível: o envio de e-mails ainda não foi configurado no servidor.'
+            });
+          } else {
+            console.warn('Falha ao enviar e-mail de confirmação:', err?.message || err);
+            sendHttpJson(res, 502, {
+              ok: false,
+              code: 'EMAIL_SEND_FAILED',
+              error: 'Não foi possível enviar o e-mail de confirmação. Confira o endereço e tente novamente.'
+            });
+          }
+          return;
+        }
+        sendHttpJson(res, 200, {
+          ok: true,
+          pending: true,
+          email: prep.email,
+          maskedEmail: maskEmail(prep.email),
+          expiresInSec: 600,
+          resendInSec: 60
+        });
+      } catch {
+        sendHttpJson(res, 400, { ok: false, code: 'BAD_REQUEST', error: 'Requisição inválida.' });
+      }
+      return;
+    }
+
+    // Etapa 2 do cadastro: confere o código e cria a conta
+    if (reqUrl.pathname === '/api/auth/register/verify' && req.method === 'POST') {
+      const ip = extractClientIp(req);
+      try {
+        const body = await readJsonBody(req);
+        if (!pendingRegistrations.hitIp(`verify:${ip}`, 20)) {
+          sendHttpJson(res, 429, { ok: false, code: 'RATE_LIMITED', error: 'Muitas tentativas. Aguarde alguns minutos.' });
+          return;
+        }
+        const email = String(body.email || '').trim().toLowerCase();
+        const check = pendingRegistrations.verify(email, body.code);
+        if (!check.ok) {
+          sendHttpJson(res, 400, check);
+          return;
+        }
+        const result = await userStore.createAccountFromRegistration(check.prep, { emailVerified: true });
+        if (!result.ok) {
+          sendHttpJson(res, 400, result);
+          return;
+        }
+        sendHttpJson(res, 201, result);
+      } catch {
+        sendHttpJson(res, 400, { ok: false, code: 'BAD_REQUEST', error: 'Requisição inválida.' });
+      }
+      return;
+    }
+
+    // Reenvio do código (com intervalo mínimo de 60s)
+    if (reqUrl.pathname === '/api/auth/register/resend' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody(req);
+        const email = String(body.email || '').trim().toLowerCase();
+        const allowed = pendingRegistrations.canSend(email);
+        if (!allowed.ok) {
+          sendHttpJson(res, 429, allowed);
+          return;
+        }
+        const again = pendingRegistrations.resend(email);
+        if (!again) {
+          sendHttpJson(res, 400, {
+            ok: false,
+            code: 'CODE_EXPIRED',
+            error: 'Cadastro expirado. Preencha os dados novamente.'
+          });
+          return;
+        }
+        try {
+          await sendVerificationCode(email, again.code, again.prep.nickname);
+        } catch {
+          sendHttpJson(res, 502, { ok: false, code: 'EMAIL_SEND_FAILED', error: 'Não foi possível reenviar o e-mail.' });
+          return;
+        }
+        sendHttpJson(res, 200, { ok: true, maskedEmail: maskEmail(email), resendInSec: 60 });
+      } catch {
+        sendHttpJson(res, 400, { ok: false, code: 'BAD_REQUEST', error: 'Requisição inválida.' });
+      }
+      return;
+    }
+
     if (reqUrl.pathname === '/api/auth/login' && req.method === 'POST') {
+      const ip = extractClientIp(req);
+      if (isLoginThrottled(ip)) {
+        sendHttpJson(res, 429, {
+          ok: false,
+          code: 'RATE_LIMITED',
+          error: 'Muitas tentativas de login erradas. Aguarde 15 minutos.'
+        });
+        return;
+      }
       try {
         const body = await readJsonBody(req);
         const result = userStore.login({
@@ -476,6 +672,7 @@ export function createOpenSpeakServer(overrides = {}) {
           password: body.password
         });
         if (!result.ok) {
+          registerFailedLogin(ip);
           sendHttpJson(res, 401, result);
           return;
         }
@@ -494,7 +691,7 @@ export function createOpenSpeakServer(overrides = {}) {
         sendHttpJson(res, 401, { ok: false, code: 'INVALID_SESSION', error: 'Sessão expirada.' });
         return;
       }
-      sendHttpJson(res, 200, { ok: true, user });
+      sendHttpJson(res, 200, { ok: true, user: { ...user, ...(userStore.getAccountPrivate(user.username) || {}) } });
       return;
     }
 
@@ -882,6 +1079,8 @@ export function createOpenSpeakServer(overrides = {}) {
             ip: clientIp,
             serverId: activeServerId,
             username: account.username,
+            tag: account.tag || '',
+            memberSince: account.createdAt || null,
             role: member.role,
             roleName: member.roleName,
             roleColor: member.roleColor,
@@ -911,6 +1110,8 @@ export function createOpenSpeakServer(overrides = {}) {
             userId,
             username: account.username,
             nickname: displayNick,
+            tag: account.tag || '',
+            email: userStore.getAccountPrivate(account.username)?.email || '',
             role: member.role,
             roleName: member.roleName,
             roleColor: member.roleColor,
@@ -1519,10 +1720,11 @@ export function createOpenSpeakServer(overrides = {}) {
             return;
           }
           const newNick = res.account.nickname;
+          const newTag = res.account.tag || '';
           const onlineMatches = roomManager.findUsersByUsername(currentUser.username);
           const affectedServers = new Set();
           for (const u of onlineMatches) {
-            roomManager.updateNickname(u.id, newNick);
+            roomManager.updateNickname(u.id, newNick, newTag);
             if (u.serverId) affectedServers.add(u.serverId);
             if (u.voiceServerId) affectedServers.add(u.voiceServerId);
             const targetWs = socketsByUserId.get(u.id);
@@ -1531,7 +1733,8 @@ export function createOpenSpeakServer(overrides = {}) {
                 type: 'nickname-changed',
                 ok: true,
                 username: currentUser.username,
-                nickname: newNick
+                nickname: newNick,
+                tag: newTag
               });
             }
           }
@@ -2698,6 +2901,7 @@ export function createOpenSpeakServer(overrides = {}) {
       host: config.host,
       port: actualPort,
       storageType: userStore.storageType,
+      mailProvider: mailer.provider || null,
       url: `${protocol}://localhost:${actualPort}`
     };
   }
@@ -2705,6 +2909,7 @@ export function createOpenSpeakServer(overrides = {}) {
   async function close() {
     clearInterval(heartbeatInterval);
     clearInterval(afkCheckInterval);
+    pendingRegistrations.close();
     mediaStore.close();
     for (const client of wss.clients) {
       client.terminate();
@@ -2724,9 +2929,16 @@ if (isMainModule) {
   const app = createOpenSpeakServer();
   app
     .start()
-    .then(({ url, host, port, storageType }) => {
+    .then(({ url, host, port, storageType, mailProvider }) => {
       console.log(`🎙️  Ricardinho Speak rodando em ${url} (bind ${host}:${port})`);
       console.log(`💾 Banco de contas: ${storageType === 'postgresql' ? 'PostgreSQL (DATABASE_URL)' : 'Arquivo local (data/users.json)'}`);
+      if (app.config.requireEmailVerification !== false) {
+        console.log(
+          mailProvider
+            ? `📧 Verificação de e-mail ativa via ${mailProvider.toUpperCase()}`
+            : '⚠️  Verificação de e-mail ativa sem provedor (configure BREVO_API_KEY ou RESEND_API_KEY + MAIL_FROM)'
+        );
+      }
       console.log(`🛡️  Token de Administrador: ${app.config.adminToken}`);
       if (app.config.inviteCode) {
         console.log(`🔒 Código de Convite ativo para cadastro`);

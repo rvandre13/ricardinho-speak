@@ -421,20 +421,40 @@ const el = {
   btnChatSend: document.getElementById('btn-chat-send'),
 
   modalConnect: document.getElementById('modal-connect'),
+  authTabsBar: document.getElementById('auth-tabs-bar'),
   formConnect: document.getElementById('form-connect'),
   savedSessionBox: document.getElementById('saved-session-box'),
   savedSessionUser: document.getElementById('saved-session-user'),
   savedSessionServer: document.getElementById('saved-session-server'),
   btnQuickConnect: document.getElementById('btn-quick-connect'),
   btnForgetSession: document.getElementById('btn-forget-session'),
+  labelUsername: document.getElementById('label-username'),
+  hintUsername: document.getElementById('hint-username'),
   inputUsername: document.getElementById('input-username'),
+  registerIdentityFields: document.getElementById('register-identity-fields'),
+  inputRegisterNickname: document.getElementById('input-register-nickname'),
+  inputRegisterEmail: document.getElementById('input-register-email'),
   inputPassword: document.getElementById('input-password'),
+  registerPasswordExtras: document.getElementById('register-password-extras'),
+  passwordStrengthBox: document.getElementById('password-strength-box'),
+  passStrengthLabel: document.getElementById('pass-strength-label'),
+  passStrengthFill: document.getElementById('pass-strength-fill'),
+  inputPasswordConfirm: document.getElementById('input-password-confirm'),
+  passwordConfirmHint: document.getElementById('password-confirm-hint'),
   registerExtraFields: document.getElementById('register-extra-fields'),
   inputRegisterAdminToken: document.getElementById('input-register-admin-token'),
   inviteCodeField: document.getElementById('invite-code-field'),
   inputInviteCode: document.getElementById('input-invite-code'),
   authError: document.getElementById('auth-error'),
   btnAuthSubmit: document.getElementById('btn-auth-submit'),
+  registerVerifyPanel: document.getElementById('register-verify-panel'),
+  verifyEmailDisplay: document.getElementById('verify-email-display'),
+  formVerifyEmail: document.getElementById('form-verify-email'),
+  inputVerifyCode: document.getElementById('input-verify-code'),
+  verifyError: document.getElementById('verify-error'),
+  btnVerifySubmit: document.getElementById('btn-verify-submit'),
+  btnVerifyBack: document.getElementById('btn-verify-back'),
+  btnResendCode: document.getElementById('btn-resend-code'),
   serverUrlToggleRow: document.getElementById('server-url-toggle-row'),
   btnToggleServerUrl: document.getElementById('btn-toggle-server-url'),
   serverUrlGroup: document.getElementById('server-url-group'),
@@ -559,7 +579,10 @@ const el = {
   modalProfile: document.getElementById('modal-profile'),
   profileAvatar: document.getElementById('profile-avatar'),
   profileUsername: document.getElementById('profile-username'),
+  profileTag: document.getElementById('profile-tag'),
+  btnCopyProfileTag: document.getElementById('btn-copy-profile-tag'),
   profileLoginHandle: document.getElementById('profile-login-handle'),
+  profileEmailInfo: document.getElementById('profile-email-info'),
   profileRoleBadge: document.getElementById('profile-role-badge'),
   profileCreatedAt: document.getElementById('profile-created-at'),
   profileServer: document.getElementById('profile-server'),
@@ -571,6 +594,7 @@ const el = {
   formChangePassword: document.getElementById('form-change-password'),
   inputCurrentPass: document.getElementById('input-current-pass'),
   inputNewPass: document.getElementById('input-new-pass'),
+  inputNewPassConfirm: document.getElementById('input-new-pass-confirm'),
   changePassError: document.getElementById('change-pass-error'),
   btnCheckUpdates: document.getElementById('btn-check-updates'),
   btnLogout: document.getElementById('btn-logout'),
@@ -620,6 +644,7 @@ const el = {
   accountsList: document.getElementById('accounts-list'),
   bansList: document.getElementById('bans-list'),
   contextMenu: document.getElementById('context-menu'),
+  userMiniProfile: document.getElementById('user-mini-profile'),
 
   toast: document.getElementById('toast')
 };
@@ -644,6 +669,13 @@ const state = {
   authToken: '',
   username: '',
   nickname: '',
+  userTag: '',
+  userEmail: '',
+  serverAuthCaps: { emailVerification: true, strongPasswords: true },
+  pendingRegistration: null,
+  resendTimer: null,
+  resendCooldownSec: 0,
+  miniProfileUserId: null,
   createdAt: null,
   storageType: 'json',
   serverOrigin: '',
@@ -1117,12 +1149,28 @@ function updateStorageBadge(storageType) {
 function populateProfileModal() {
   const loginName = state.username || 'Usuário';
   const displayNick = state.nickname || loginName;
+  const tag = state.userTag || '';
   el.profileAvatar.textContent = displayNick.charAt(0).toUpperCase();
   el.profileUsername.textContent = displayNick;
+  if (el.profileTag) {
+    el.profileTag.textContent = tag ? `#${tag}` : '';
+    el.profileTag.classList.toggle('hidden', !tag);
+  }
+  if (el.btnCopyProfileTag) {
+    el.btnCopyProfileTag.classList.toggle('hidden', !tag);
+  }
   const nickDiffers = Boolean(state.username && displayNick.toLowerCase() !== state.username.toLowerCase());
   if (el.profileLoginHandle) {
-    el.profileLoginHandle.textContent = `Login: @${loginName}`;
-    el.profileLoginHandle.classList.toggle('hidden', !nickDiffers);
+    el.profileLoginHandle.textContent = `Login de acesso: @${loginName}`;
+    el.profileLoginHandle.classList.remove('hidden');
+  }
+  if (el.profileEmailInfo) {
+    if (state.userEmail) {
+      el.profileEmailInfo.textContent = `E-mail: ${state.userEmail} ✓`;
+      el.profileEmailInfo.classList.remove('hidden');
+    } else {
+      el.profileEmailInfo.classList.add('hidden');
+    }
   }
   if (el.inputNewNickname) {
     el.inputNewNickname.value = displayNick;
@@ -1164,7 +1212,149 @@ function populateProfileModal() {
   el.changePassError.classList.add('hidden');
   el.inputCurrentPass.value = '';
   el.inputNewPass.value = '';
+  if (el.inputNewPassConfirm) el.inputNewPassConfirm.value = '';
   el.btnCheckUpdates.classList.toggle('hidden', !IS_TAURI);
+}
+
+const COMMON_WEAK_PASSWORDS = new Set([
+  '12345678',
+  '123456789',
+  'password',
+  'password1',
+  'senha123',
+  'qwerty123',
+  'abc12345',
+  'admin123',
+  'iloveyou',
+  '11111111'
+]);
+
+function evaluatePasswordStrength(password, username = '') {
+  const pwd = typeof password === 'string' ? password : '';
+  const rules = {
+    len: pwd.length >= 8 && pwd.length <= 64,
+    upper: /[A-Z]/.test(pwd),
+    lower: /[a-z]/.test(pwd),
+    num: /\d/.test(pwd),
+    sym: /[^A-Za-z0-9]/.test(pwd)
+  };
+  const passed = Object.values(rules).filter(Boolean).length;
+  const lower = pwd.toLowerCase();
+  const user = String(username || '').trim().toLowerCase();
+  const containsUser = user.length >= 3 && lower.includes(user);
+  const isCommon = COMMON_WEAK_PASSWORDS.has(lower);
+  const ok = passed === 5 && !containsUser && !isCommon;
+
+  let level = 'weak';
+  let label = 'Fraca';
+  if (!pwd) {
+    label = 'Digite uma senha forte';
+  } else if (ok) {
+    level = 'strong';
+    label = 'Forte ✓';
+  } else if (passed >= 3 && !isCommon && !containsUser) {
+    level = 'medium';
+    label = 'Média';
+  }
+
+  let error = '';
+  if (!ok) {
+    if (containsUser) error = 'A senha não pode conter o seu nome de usuário.';
+    else error = 'Senha fraca: use no mínimo 8 caracteres com letra maiúscula, minúscula, número e símbolo.';
+  }
+  return { ok, passed, level, label, rules, error };
+}
+
+function updatePasswordStrengthUi() {
+  if (state.authMode !== 'register') return;
+  const pwd = el.inputPassword?.value || '';
+  const username = el.inputUsername?.value || '';
+  const info = evaluatePasswordStrength(pwd, username);
+
+  if (el.passStrengthLabel) {
+    el.passStrengthLabel.textContent = info.label;
+    el.passStrengthLabel.className = `pass-strength-label${pwd ? ` ${info.level}` : ''}`;
+  }
+  if (el.passStrengthFill) {
+    const pct = pwd ? Math.max(12, Math.round((info.passed / 5) * 100)) : 0;
+    el.passStrengthFill.style.width = `${pct}%`;
+    el.passStrengthFill.className = `pass-strength-fill${pwd ? ` ${info.level}` : ''}`;
+  }
+  if (el.passwordStrengthBox) {
+    el.passwordStrengthBox.querySelectorAll('[data-pass-rule]').forEach((node) => {
+      const key = node.dataset.passRule;
+      node.classList.toggle('met', Boolean(info.rules[key]));
+    });
+  }
+
+  if (el.passwordConfirmHint && el.inputPasswordConfirm) {
+    const conf = el.inputPasswordConfirm.value;
+    if (!conf) {
+      el.passwordConfirmHint.classList.add('hidden');
+      el.passwordConfirmHint.className = 'field-hint hidden';
+    } else if (conf === pwd) {
+      el.passwordConfirmHint.textContent = 'As senhas conferem ✓';
+      el.passwordConfirmHint.className = 'field-hint ok';
+    } else {
+      el.passwordConfirmHint.textContent = 'As senhas não conferem.';
+      el.passwordConfirmHint.className = 'field-hint error';
+    }
+  }
+}
+
+function updateResendButtonUi() {
+  if (!el.btnResendCode) return;
+  if (state.resendCooldownSec > 0) {
+    el.btnResendCode.disabled = true;
+    el.btnResendCode.textContent = `Reenviar (${state.resendCooldownSec}s)`;
+  } else {
+    el.btnResendCode.disabled = false;
+    el.btnResendCode.textContent = 'Reenviar código';
+  }
+}
+
+function startResendCooldown(seconds = 60) {
+  clearInterval(state.resendTimer);
+  state.resendCooldownSec = Math.max(0, Number(seconds) || 60);
+  updateResendButtonUi();
+  if (state.resendCooldownSec <= 0) return;
+  state.resendTimer = setInterval(() => {
+    state.resendCooldownSec = Math.max(0, state.resendCooldownSec - 1);
+    updateResendButtonUi();
+    if (state.resendCooldownSec <= 0) {
+      clearInterval(state.resendTimer);
+      state.resendTimer = null;
+    }
+  }, 1000);
+}
+
+function showRegisterVerifyStep(pending) {
+  state.pendingRegistration = pending;
+  el.formConnect?.classList.add('hidden');
+  el.authTabsBar?.classList.add('hidden');
+  el.savedSessionBox?.classList.add('hidden');
+  el.registerVerifyPanel?.classList.remove('hidden');
+  if (el.verifyEmailDisplay) {
+    el.verifyEmailDisplay.textContent = pending.maskedEmail || pending.email;
+  }
+  if (el.inputVerifyCode) {
+    el.inputVerifyCode.value = '';
+    setTimeout(() => el.inputVerifyCode?.focus(), 40);
+  }
+  el.verifyError?.classList.add('hidden');
+  startResendCooldown(pending.resendInSec || 60);
+}
+
+function exitRegisterVerifyStep() {
+  state.pendingRegistration = null;
+  clearInterval(state.resendTimer);
+  state.resendTimer = null;
+  state.resendCooldownSec = 0;
+  el.registerVerifyPanel?.classList.add('hidden');
+  el.formConnect?.classList.remove('hidden');
+  el.authTabsBar?.classList.remove('hidden');
+  el.verifyError?.classList.add('hidden');
+  refreshSavedSessionBanner();
 }
 
 function refreshSavedSessionBanner() {
@@ -1186,12 +1376,20 @@ function refreshSavedSessionBanner() {
     el.savedSessionBox.classList.add('hidden');
   }
 
-  // Verifica se o servidor exige código de convite no cadastro
+  // Verifica se o servidor exige código de convite, verificação de e-mail e senha forte no cadastro
   fetch(`${origin}/api/health`)
     .then((r) => (r.ok ? r.json() : null))
     .then((data) => {
-      if (data && el.inviteCodeField) {
+      if (!data) return;
+      if (el.inviteCodeField) {
         el.inviteCodeField.classList.toggle('hidden', !data.requireInviteCode);
+      }
+      state.serverAuthCaps = {
+        emailVerification: data.emailVerification !== false,
+        strongPasswords: data.strongPasswords !== false
+      };
+      if (state.authMode === 'register') {
+        syncAuthModeUi();
       }
     })
     .catch(() => {});
@@ -1746,6 +1944,8 @@ function connectWebSocket() {
         state.userId = msg.userId;
         state.username = msg.username || state.username;
         state.nickname = msg.nickname || state.username;
+        state.userTag = msg.tag || state.userTag || '';
+        state.userEmail = msg.email || '';
         state.role = msg.role || 'user';
         state.roleName = msg.roleName || (state.role === 'admin' ? 'Admin' : state.role === 'mod' ? 'Moderador' : 'Usuário');
         state.roleColor = msg.roleColor || '';
@@ -2113,6 +2313,7 @@ function connectWebSocket() {
       case 'nickname-changed': {
         const nextNick = msg.nickname || state.username;
         state.nickname = nextNick;
+        if (msg.tag) state.userTag = msg.tag;
         prefs.nickname = nextNick;
         savePrefs(prefs);
         el.selfNickname.textContent = nextNick;
@@ -2120,13 +2321,18 @@ function connectWebSocket() {
         if (!el.modalProfile.classList.contains('hidden')) {
           populateProfileModal();
         }
-        showToast(`Nick alterado para "${nextNick}"!`);
+        showToast(
+          state.userTag
+            ? `Apelido alterado para "${nextNick}#${state.userTag}"!`
+            : `Apelido alterado para "${nextNick}"!`
+        );
         break;
       }
 
       case 'password-changed': {
         el.inputCurrentPass.value = '';
         el.inputNewPass.value = '';
+        if (el.inputNewPassConfirm) el.inputNewPassConfirm.value = '';
         el.changePassError.classList.add('hidden');
         showToast('Senha alterada com sucesso!');
         break;
@@ -2664,8 +2870,8 @@ function createRoomNode(ch) {
       if (canDrag) {
         li.draggable = true;
         li.title = isSelf
-          ? 'Arraste para outra sala para trocar de canal'
-          : 'Arraste para mover de sala • Botão direito para opções';
+          ? 'Arraste para outra sala • Duplo clique para ver seu perfil'
+          : 'Arraste para mover de sala • Duplo clique para ver perfil • Botão direito para opções';
 
         li.addEventListener('dragstart', (e) => {
           state.draggingUser = { userId: user.id, role: user.role, fromChannelId: ch.id };
@@ -2673,6 +2879,7 @@ function createRoomNode(ch) {
           e.dataTransfer.effectAllowed = 'move';
           e.dataTransfer.setData('text/plain', user.id);
           closeContextMenu();
+          closeUserMiniProfile();
         });
 
         li.addEventListener('dragend', () => {
@@ -2683,13 +2890,22 @@ function createRoomNode(ch) {
           });
         });
       } else if (!isSelf) {
-        li.title = 'Clique com o botão direito para volume e opções';
+        li.title = 'Duplo clique para ver perfil • Botão direito para volume e opções';
+      } else {
+        li.title = 'Duplo clique para ver seu perfil';
       }
+
+      li.addEventListener('dblclick', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        openUserMiniProfile(user, ch, e.clientX, e.clientY);
+      });
 
       if (!isSelf) {
         li.addEventListener('contextmenu', (e) => {
           e.preventDefault();
           e.stopPropagation();
+          closeUserMiniProfile();
           openUserContextMenu(user, ch, e.clientX, e.clientY);
         });
       }
@@ -3081,6 +3297,305 @@ function setLocalUserVolume(user, gain) {
   renderChannelTree();
 }
 
+function closeUserMiniProfile() {
+  state.miniProfileUserId = null;
+  if (!el.userMiniProfile) return;
+  el.userMiniProfile.classList.add('hidden');
+  el.userMiniProfile.replaceChildren();
+}
+
+function positionMiniProfile(x, y) {
+  if (!el.userMiniProfile) return;
+  el.userMiniProfile.classList.remove('hidden');
+  const rect = el.userMiniProfile.getBoundingClientRect();
+  const maxX = Math.max(8, window.innerWidth - rect.width - 10);
+  const maxY = Math.max(8, window.innerHeight - rect.height - 10);
+  const targetX = x + 12 <= maxX ? x + 12 : Math.max(8, x - rect.width - 12);
+  el.userMiniProfile.style.left = `${Math.max(8, Math.min(targetX, maxX))}px`;
+  el.userMiniProfile.style.top = `${Math.max(8, Math.min(y - 24, maxY))}px`;
+}
+
+function openUserMiniProfile(user, channel, x, y) {
+  if (!el.userMiniProfile || !user) return;
+  closeContextMenu();
+
+  const isSelf = user.id === state.userId;
+  const inMyChannel = Boolean(channel && channel.id === state.currentChannelId);
+  const tag = user.tag || (isSelf ? state.userTag : '') || '';
+  const fullHandle = tag ? `${user.nickname}#${tag}` : user.nickname;
+  state.miniProfileUserId = user.id;
+
+  const frag = document.createDocumentFragment();
+
+  // Banner colorido com a cor do cargo ou gradiente do Ricardinho Speak
+  const banner = document.createElement('div');
+  banner.className = 'mini-profile-banner';
+  if (user.role === 'admin') {
+    banner.style.background = 'linear-gradient(135deg, #d97706, #f59e0b)';
+  } else if (user.roleColor && /^#[0-9a-fA-F]{6}$/.test(user.roleColor)) {
+    banner.style.background = `linear-gradient(135deg, ${user.roleColor}, #1e293b)`;
+  }
+
+  const closeBtn = document.createElement('button');
+  closeBtn.type = 'button';
+  closeBtn.className = 'mini-profile-close';
+  closeBtn.setAttribute('aria-label', 'Fechar');
+  closeBtn.textContent = '×';
+  closeBtn.addEventListener('click', closeUserMiniProfile);
+  banner.appendChild(closeBtn);
+  frag.appendChild(banner);
+
+  // Avatar + ponto de status ao vivo
+  const avatarRow = document.createElement('div');
+  avatarRow.className = 'mini-profile-avatar-row';
+
+  const avatarWrap = document.createElement('div');
+  avatarWrap.className = 'mini-profile-avatar-wrap';
+
+  const avatar = document.createElement('div');
+  avatar.className = 'mini-profile-avatar';
+  avatar.textContent = (user.nickname || '?').charAt(0).toUpperCase();
+  if (user.role === 'admin') {
+    avatar.style.background = 'linear-gradient(135deg, #f59e0b, #ea580c)';
+  } else if (user.roleColor && /^#[0-9a-fA-F]{6}$/.test(user.roleColor)) {
+    avatar.style.background = `linear-gradient(135deg, ${user.roleColor}, #0ea5e9)`;
+  }
+
+  const statusDot = document.createElement('span');
+  statusDot.className = 'mini-profile-status-dot';
+  let statusText = 'Online na sala';
+  if (user.screenShare?.active) {
+    statusDot.classList.add('live');
+    statusText = `Ao Vivo (${user.screenShare.resolution} • ${user.screenShare.fps} FPS)`;
+  } else if (user.deafened || channel?.isAfk) {
+    statusDot.classList.add('deafened');
+    statusText = channel?.isAfk ? 'Ausente (AFK)' : 'Áudio silenciado';
+  } else if (user.serverMuted) {
+    statusDot.classList.add('muted');
+    statusText = 'Mutado pelo administrador';
+  } else if (user.muted || channel?.mutedRoom) {
+    statusDot.classList.add('muted');
+    statusText = 'Microfone mutado';
+  } else if (user.speaking) {
+    statusDot.classList.add('speaking');
+    statusText = 'Falando agora';
+  }
+
+  avatarWrap.append(avatar, statusDot);
+  avatarRow.appendChild(avatarWrap);
+
+  if (isSelf) {
+    const selfPill = document.createElement('span');
+    selfPill.className = 'mono-badge';
+    selfPill.textContent = 'Você';
+    avatarRow.appendChild(selfPill);
+  }
+  frag.appendChild(avatarRow);
+
+  // Corpo
+  const body = document.createElement('div');
+  body.className = 'mini-profile-body';
+
+  // Identidade: Apelido + #0000 estilo Discord + botão copiar
+  const identity = document.createElement('div');
+  identity.className = 'mini-profile-identity';
+
+  const nameRow = document.createElement('div');
+  nameRow.className = 'mini-profile-name-row';
+
+  const nickEl = document.createElement('span');
+  nickEl.className = 'mini-profile-nick';
+  nickEl.textContent = user.nickname;
+  nameRow.appendChild(nickEl);
+
+  if (tag) {
+    const tagEl = document.createElement('span');
+    tagEl.className = 'mini-profile-tag';
+    tagEl.textContent = `#${tag}`;
+    nameRow.appendChild(tagEl);
+
+    const copyBtn = document.createElement('button');
+    copyBtn.type = 'button';
+    copyBtn.className = 'mini-profile-copy-btn';
+    copyBtn.textContent = 'Copiar';
+    copyBtn.title = `Copiar ${fullHandle}`;
+    copyBtn.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(fullHandle);
+        showToast(`Copiado: ${fullHandle}`);
+      } catch {
+        showToast(fullHandle);
+      }
+    });
+    nameRow.appendChild(copyBtn);
+  }
+  identity.appendChild(nameRow);
+
+  const badgesRow = document.createElement('div');
+  badgesRow.className = 'mini-profile-badges';
+  const roleBadge = createRoleBadgeEl(user.role, user.roleName, user.roleColor);
+  if (roleBadge) {
+    badgesRow.appendChild(roleBadge);
+  } else {
+    const memberBadge = document.createElement('span');
+    memberBadge.className = 'mono-badge';
+    memberBadge.textContent = 'Membro';
+    badgesRow.appendChild(memberBadge);
+  }
+  if (user.screenShare?.active) {
+    const liveChip = document.createElement('span');
+    liveChip.className = 'user-live-badge';
+    liveChip.textContent = 'AO VIVO';
+    badgesRow.appendChild(liveChip);
+  }
+  identity.appendChild(badgesRow);
+  body.appendChild(identity);
+
+  const div1 = document.createElement('div');
+  div1.className = 'mini-profile-divider';
+  body.appendChild(div1);
+
+  // Informações (Status, Sala, Membro desde)
+  const infoGrid = document.createElement('div');
+  infoGrid.className = 'mini-profile-info-grid';
+
+  const addInfoRow = (label, value) => {
+    const r = document.createElement('div');
+    r.className = 'mini-profile-info-row';
+    const l = document.createElement('span');
+    l.className = 'mini-profile-info-label';
+    l.textContent = label;
+    const v = document.createElement('span');
+    v.className = 'mini-profile-info-val';
+    v.textContent = value;
+    v.title = value;
+    r.append(l, v);
+    infoGrid.appendChild(r);
+  };
+
+  addInfoRow('Status', statusText);
+  if (channel?.name) {
+    addInfoRow('Sala atual', `# ${channel.name}`);
+  }
+  const memberSince = user.memberSince || (isSelf ? state.createdAt : null);
+  if (memberSince) {
+    addInfoRow(
+      'Membro desde',
+      new Date(memberSince).toLocaleDateString('pt-BR', { day: '2-digit', month: 'short', year: 'numeric' })
+    );
+  }
+  body.appendChild(infoGrid);
+
+  // Volume individual (apenas para outros usuários)
+  if (!isSelf) {
+    const currentGain =
+      prefs.volumesByNick[user.nickname] !== undefined
+        ? prefs.volumesByNick[user.nickname]
+        : audio.getPeerVolume(user.id);
+    const currentPct = Math.round(currentGain * 100);
+
+    const volBox = document.createElement('div');
+    volBox.className = 'mini-profile-volume';
+
+    const volHead = document.createElement('div');
+    volHead.className = 'row-between';
+    const volLbl = document.createElement('span');
+    volLbl.className = 'mini-profile-info-label';
+    volLbl.textContent = 'Volume (só para você)';
+    const volRight = document.createElement('div');
+    volRight.className = 'row-gap';
+    const volVal = document.createElement('span');
+    volVal.className = 'mono-badge';
+    volVal.textContent = currentPct === 0 ? 'Mudo' : `${currentPct}%`;
+    const btnVolToggle = document.createElement('button');
+    btnVolToggle.type = 'button';
+    btnVolToggle.className = 'vol-toggle-btn';
+    btnVolToggle.textContent = currentPct === 0 ? 'Ativar' : 'Mutar';
+    volRight.append(volVal, btnVolToggle);
+    volHead.append(volLbl, volRight);
+
+    const volSlider = document.createElement('input');
+    volSlider.type = 'range';
+    volSlider.min = '0';
+    volSlider.max = '200';
+    volSlider.value = String(currentPct);
+    volSlider.addEventListener('input', () => {
+      const pct = Number(volSlider.value);
+      volVal.textContent = pct === 0 ? 'Mudo' : `${pct}%`;
+      btnVolToggle.textContent = pct === 0 ? 'Ativar' : 'Mutar';
+      setLocalUserVolume(user, pct / 100);
+    });
+
+    btnVolToggle.addEventListener('click', () => {
+      const cur = Number(volSlider.value);
+      const nextPct = cur === 0 ? Math.round((prefs.lastNonZeroVolByNick[user.nickname] || 1) * 100) : 0;
+      volSlider.value = String(nextPct);
+      volVal.textContent = nextPct === 0 ? 'Mudo' : `${nextPct}%`;
+      btnVolToggle.textContent = nextPct === 0 ? 'Ativar' : 'Mutar';
+      setLocalUserVolume(user, nextPct / 100);
+    });
+
+    volBox.append(volHead, volSlider);
+    body.appendChild(volBox);
+  }
+
+  // Ações rápidas
+  const actions = document.createElement('div');
+  actions.className = 'mini-profile-actions';
+
+  if (isSelf) {
+    const btnEdit = document.createElement('button');
+    btnEdit.type = 'button';
+    btnEdit.className = 'btn-primary btn-sm';
+    btnEdit.textContent = '✎ Editar meu perfil';
+    btnEdit.addEventListener('click', () => {
+      closeUserMiniProfile();
+      populateProfileModal();
+      openModal('modal-profile');
+    });
+    actions.appendChild(btnEdit);
+  } else {
+    if (user.screenShare?.active) {
+      const btnWatch = document.createElement('button');
+      btnWatch.type = 'button';
+      btnWatch.className = 'btn-primary btn-sm';
+      btnWatch.textContent = '📺 Assistir Live';
+      btnWatch.addEventListener('click', () => {
+        closeUserMiniProfile();
+        if (!inMyChannel && channel?.name) {
+          showToast(`Entre na sala #${channel.name} para assistir a live de ${user.nickname}.`);
+          return;
+        }
+        startWatchingScreen(user.id);
+      });
+      actions.appendChild(btnWatch);
+    }
+
+    const canMod = canModerateTarget(state.role, user.role) && (hasPerm('serverMute') || hasPerm('moveUsers') || hasPerm('banUsers'));
+    if (canMod) {
+      const btnMore = document.createElement('button');
+      btnMore.type = 'button';
+      btnMore.className = 'btn-secondary btn-sm';
+      btnMore.textContent = '⚙ Moderação';
+      btnMore.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        const rect = el.userMiniProfile.getBoundingClientRect();
+        closeUserMiniProfile();
+        openUserContextMenu(user, channel, rect.left, rect.top);
+      });
+      actions.appendChild(btnMore);
+    }
+  }
+
+  if (actions.childNodes.length > 0) {
+    body.appendChild(actions);
+  }
+
+  frag.appendChild(body);
+  el.userMiniProfile.replaceChildren(frag);
+  positionMiniProfile(x, y);
+}
+
 function openUserContextMenu(user, channel, x, y) {
   const frag = document.createDocumentFragment();
 
@@ -3088,7 +3603,7 @@ function openUserContextMenu(user, channel, x, y) {
   header.className = 'ctx-header';
   const title = document.createElement('span');
   title.className = 'ctx-title';
-  title.textContent = user.nickname;
+  title.textContent = user.tag ? `${user.nickname}#${user.tag}` : user.nickname;
   header.appendChild(title);
 
   const ctxRoleBadge = createRoleBadgeEl(user.role, user.roleName, user.roleColor);
@@ -3096,6 +3611,16 @@ function openUserContextMenu(user, channel, x, y) {
     header.appendChild(ctxRoleBadge);
   }
   frag.appendChild(header);
+
+  const btnViewProfile = document.createElement('button');
+  btnViewProfile.type = 'button';
+  btnViewProfile.className = 'ctx-item';
+  btnViewProfile.textContent = '👤 Ver perfil';
+  btnViewProfile.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    openUserMiniProfile(user, channel, x, y);
+  });
+  frag.appendChild(btnViewProfile);
 
   // Volume Individual (0%–200%)
   const currentGain =
@@ -3537,7 +4062,8 @@ function renderAccountsList() {
     ? state.accounts.filter(
         (a) =>
           a.username.toLowerCase().includes(query) ||
-          String(a.nickname || '').toLowerCase().includes(query)
+          String(a.nickname || '').toLowerCase().includes(query) ||
+          String(a.tag || '').includes(query.replace(/^#/, ''))
       )
     : state.accounts;
 
@@ -3575,10 +4101,10 @@ function renderAccountsList() {
 
     const displayAccNick = acc.nickname || acc.username;
     const nameEl = document.createElement('strong');
-    nameEl.textContent = displayAccNick;
+    nameEl.textContent = acc.tag ? `${displayAccNick}#${acc.tag}` : displayAccNick;
     titleLine.append(statusDot, nameEl);
 
-    if (displayAccNick.toLowerCase() !== acc.username.toLowerCase()) {
+    if (displayAccNick.toLowerCase() !== acc.username.toLowerCase() || acc.tag) {
       const loginTag = document.createElement('span');
       loginTag.className = 'muted-text';
       loginTag.style.fontSize = '11px';
@@ -4059,9 +4585,22 @@ document.addEventListener('click', (e) => {
   if (!el.contextMenu.classList.contains('hidden') && !el.contextMenu.contains(e.target)) {
     closeContextMenu();
   }
+  if (
+    el.userMiniProfile &&
+    !el.userMiniProfile.classList.contains('hidden') &&
+    !el.userMiniProfile.contains(e.target)
+  ) {
+    closeUserMiniProfile();
+  }
 });
-window.addEventListener('resize', closeContextMenu);
-el.channelTree.addEventListener('scroll', closeContextMenu);
+window.addEventListener('resize', () => {
+  closeContextMenu();
+  closeUserMiniProfile();
+});
+el.channelTree.addEventListener('scroll', () => {
+  closeContextMenu();
+  closeUserMiniProfile();
+});
 
 function renderActiveChannelHeader() {
   if (!state.currentChannelId) {
@@ -4162,6 +4701,31 @@ function appendChatMessage(message) {
   const author = document.createElement('span');
   author.className = `chat-author ${message.userId === state.userId ? 'self' : ''}`;
   author.textContent = message.nickname;
+  author.title = 'Duplo clique para ver perfil';
+  author.addEventListener('dblclick', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    let foundUser = null;
+    let foundChannel = null;
+    for (const ch of state.serverState.channels || []) {
+      const u = (ch.users || []).find((item) => item.id === message.userId);
+      if (u) {
+        foundUser = u;
+        foundChannel = ch;
+        break;
+      }
+    }
+    if (foundUser) {
+      openUserMiniProfile(foundUser, foundChannel, e.clientX, e.clientY);
+    } else {
+      openUserMiniProfile(
+        { id: message.userId, nickname: message.nickname, role: 'user' },
+        findChannelById(message.channelId || state.currentChannelId),
+        e.clientX,
+        e.clientY
+      );
+    }
+  });
 
   const time = document.createElement('span');
   time.className = 'chat-time';
@@ -5108,18 +5672,70 @@ el.btnSaveBookmark.addEventListener('click', () => {
   }
 });
 
+// Botões de mostrar/ocultar senha (olhinho)
+document.querySelectorAll('[data-toggle-password]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const targetId = btn.dataset.togglePassword;
+    const input = targetId ? document.getElementById(targetId) : null;
+    if (!input) return;
+    const showing = input.type === 'text';
+    input.type = showing ? 'password' : 'text';
+    btn.querySelector('.eye-open')?.classList.toggle('hidden', !showing);
+    btn.querySelector('.eye-closed')?.classList.toggle('hidden', showing);
+    input.focus();
+  });
+});
+
+el.inputPassword?.addEventListener('input', updatePasswordStrengthUi);
+el.inputPasswordConfirm?.addEventListener('input', updatePasswordStrengthUi);
+el.inputUsername?.addEventListener('input', updatePasswordStrengthUi);
+
 // Abas Login / Cadastro
+function syncAuthModeUi() {
+  const isRegister = state.authMode === 'register';
+  document.querySelectorAll('[data-auth-tab]').forEach((b) => {
+    b.classList.toggle('active', b.dataset.authTab === state.authMode);
+  });
+  el.registerIdentityFields?.classList.toggle('hidden', !isRegister);
+  el.registerPasswordExtras?.classList.toggle('hidden', !isRegister);
+  el.registerExtraFields?.classList.toggle('hidden', !isRegister);
+  el.hintUsername?.classList.toggle('hidden', !isRegister);
+  if (el.labelUsername) {
+    el.labelUsername.textContent = isRegister ? 'Nome de usuário (login)' : 'Usuário ou E-mail';
+  }
+  if (el.inputUsername) {
+    el.inputUsername.maxLength = isRegister ? 24 : 254;
+    el.inputUsername.placeholder = isRegister
+      ? 'Ex: joao.silva (usado para entrar)'
+      : 'Ex: joaozinho ou seu@email.com';
+  }
+  if (el.inputRegisterNickname) {
+    el.inputRegisterNickname.required = isRegister;
+  }
+  if (el.inputRegisterEmail) {
+    el.inputRegisterEmail.required = isRegister && state.serverAuthCaps.emailVerification;
+  }
+  if (el.inputPasswordConfirm) {
+    el.inputPasswordConfirm.required = isRegister;
+  }
+  el.inputPassword.autocomplete = isRegister ? 'new-password' : 'current-password';
+  el.inputPassword.minLength = isRegister && state.serverAuthCaps.strongPasswords ? 8 : 4;
+  el.inputPassword.placeholder = isRegister
+    ? 'Mínimo 8 caracteres (senha forte)'
+    : 'Sua senha';
+  el.btnAuthSubmit.textContent = isRegister
+    ? state.serverAuthCaps.emailVerification
+      ? 'Enviar código de confirmação'
+      : 'Criar Conta e Entrar'
+    : 'Entrar no Servidor';
+  el.authError.classList.add('hidden');
+  if (isRegister) updatePasswordStrengthUi();
+}
+
 document.querySelectorAll('[data-auth-tab]').forEach((btn) => {
   btn.addEventListener('click', () => {
     state.authMode = btn.dataset.authTab === 'register' ? 'register' : 'login';
-    document.querySelectorAll('[data-auth-tab]').forEach((b) => {
-      b.classList.toggle('active', b.dataset.authTab === state.authMode);
-    });
-    el.registerExtraFields.classList.toggle('hidden', state.authMode !== 'register');
-    el.inputPassword.autocomplete = state.authMode === 'register' ? 'new-password' : 'current-password';
-    el.btnAuthSubmit.textContent =
-      state.authMode === 'register' ? 'Criar Conta e Entrar' : 'Entrar no Servidor';
-    el.authError.classList.add('hidden');
+    syncAuthModeUi();
   });
 });
 
@@ -5344,16 +5960,58 @@ el.formConnect.addEventListener('submit', async (e) => {
     return;
   }
 
-  const endpoint = state.authMode === 'register' ? '/api/auth/register' : '/api/auth/login';
-  const body =
-    state.authMode === 'register'
-      ? {
-          username,
-          password,
-          adminToken: el.inputRegisterAdminToken.value.trim(),
-          inviteCode: el.inputInviteCode.value.trim()
-        }
-      : { username, password };
+  const isRegister = state.authMode === 'register';
+  const nickname = isRegister ? (el.inputRegisterNickname?.value || '').trim() : '';
+  const email = isRegister ? (el.inputRegisterEmail?.value || '').trim().toLowerCase() : '';
+  const confirmPassword = isRegister ? el.inputPasswordConfirm?.value || '' : '';
+
+  if (isRegister) {
+    if (nickname.length < 2 || nickname.length > 24) {
+      el.authError.textContent = 'Informe um apelido (nick) entre 2 e 24 caracteres.';
+      el.authError.classList.remove('hidden');
+      el.inputRegisterNickname?.focus();
+      return;
+    }
+    if (state.serverAuthCaps.emailVerification && !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) {
+      el.authError.textContent = 'Informe um e-mail válido para receber o código de confirmação.';
+      el.authError.classList.remove('hidden');
+      el.inputRegisterEmail?.focus();
+      return;
+    }
+    if (state.serverAuthCaps.strongPasswords) {
+      const check = evaluatePasswordStrength(password, username);
+      if (!check.ok) {
+        el.authError.textContent = check.error;
+        el.authError.classList.remove('hidden');
+        el.inputPassword?.focus();
+        return;
+      }
+    }
+    if (password !== confirmPassword) {
+      el.authError.textContent = 'A confirmação de senha não confere.';
+      el.authError.classList.remove('hidden');
+      el.inputPasswordConfirm?.focus();
+      return;
+    }
+  }
+
+  const useEmailVerify = isRegister && state.serverAuthCaps.emailVerification;
+  const endpoint = isRegister
+    ? useEmailVerify
+      ? '/api/auth/register/start'
+      : '/api/auth/register'
+    : '/api/auth/login';
+  const body = isRegister
+    ? {
+        username,
+        nickname,
+        email,
+        password,
+        confirmPassword,
+        adminToken: el.inputRegisterAdminToken.value.trim(),
+        inviteCode: el.inputInviteCode.value.trim()
+      }
+    : { username, password };
 
   el.btnAuthSubmit.disabled = true;
   try {
@@ -5369,19 +6027,125 @@ el.formConnect.addEventListener('submit', async (e) => {
       return;
     }
 
+    if (data.pending) {
+      showRegisterVerifyStep({
+        origin,
+        email: data.email || email,
+        maskedEmail: data.maskedEmail || email,
+        password,
+        rememberLogin: Boolean(el.checkRememberLogin?.checked),
+        resendInSec: data.resendInSec || 60
+      });
+      return;
+    }
+
     if (el.checkRememberLogin?.checked) {
       prefs.credentialsByServer[origin] = { username: data.user.username, password };
     } else {
       delete prefs.credentialsByServer[origin];
     }
     el.inputPassword.value = '';
+    if (el.inputPasswordConfirm) el.inputPasswordConfirm.value = '';
     el.inputRegisterAdminToken.value = '';
+    state.userTag = data.user.tag || '';
     await enterWithSession(origin, data.token, data.user.username, data.user.role, data.user.nickname);
   } catch {
     el.authError.textContent = 'Não foi possível conectar ao servidor informado.';
     el.authError.classList.remove('hidden');
   } finally {
     el.btnAuthSubmit.disabled = false;
+  }
+});
+
+// Etapa 2 do cadastro: confirmação do código enviado ao e-mail
+el.inputVerifyCode?.addEventListener('input', () => {
+  el.inputVerifyCode.value = el.inputVerifyCode.value.replace(/\D/g, '').slice(0, 6);
+});
+
+el.btnVerifyBack?.addEventListener('click', () => {
+  exitRegisterVerifyStep();
+});
+
+el.btnResendCode?.addEventListener('click', async () => {
+  const pending = state.pendingRegistration;
+  if (!pending || state.resendCooldownSec > 0) return;
+  el.verifyError?.classList.add('hidden');
+  el.btnResendCode.disabled = true;
+  try {
+    const res = await fetch(`${pending.origin}/api/auth/register/resend`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: pending.email })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.ok) {
+      el.verifyError.textContent = data.error || 'Não foi possível reenviar o código.';
+      el.verifyError.classList.remove('hidden');
+      if (data.retryAfter) startResendCooldown(data.retryAfter);
+      else updateResendButtonUi();
+      return;
+    }
+    showToast(`Novo código enviado para ${data.maskedEmail || pending.maskedEmail}!`);
+    startResendCooldown(data.resendInSec || 60);
+  } catch {
+    el.verifyError.textContent = 'Erro de conexão ao reenviar o código.';
+    el.verifyError.classList.remove('hidden');
+    updateResendButtonUi();
+  }
+});
+
+el.formVerifyEmail?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const pending = state.pendingRegistration;
+  if (!pending) return;
+  el.verifyError?.classList.add('hidden');
+
+  const code = (el.inputVerifyCode?.value || '').replace(/\D/g, '');
+  if (code.length !== 6) {
+    el.verifyError.textContent = 'Digite os 6 números do código enviado ao seu e-mail.';
+    el.verifyError.classList.remove('hidden');
+    el.inputVerifyCode?.focus();
+    return;
+  }
+
+  el.btnVerifySubmit.disabled = true;
+  try {
+    const res = await fetch(`${pending.origin}/api/auth/register/verify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: pending.email, code })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.ok) {
+      el.verifyError.textContent = data.error || 'Código inválido ou expirado.';
+      el.verifyError.classList.remove('hidden');
+      return;
+    }
+
+    if (pending.rememberLogin) {
+      prefs.credentialsByServer[pending.origin] = {
+        username: data.user.username,
+        password: pending.password
+      };
+    } else {
+      delete prefs.credentialsByServer[pending.origin];
+    }
+    el.inputPassword.value = '';
+    if (el.inputPasswordConfirm) el.inputPasswordConfirm.value = '';
+    el.inputRegisterAdminToken.value = '';
+    state.userTag = data.user.tag || '';
+    exitRegisterVerifyStep();
+    showToast(
+      data.user.tag
+        ? `Conta criada! Seu perfil é ${data.user.nickname}#${data.user.tag}`
+        : 'Conta criada com sucesso!'
+    );
+    await enterWithSession(pending.origin, data.token, data.user.username, data.user.role, data.user.nickname);
+  } catch {
+    el.verifyError.textContent = 'Erro de conexão ao verificar o código.';
+    el.verifyError.classList.remove('hidden');
+  } finally {
+    el.btnVerifySubmit.disabled = false;
   }
 });
 
@@ -5507,13 +6271,37 @@ el.btnResetNickname?.addEventListener('click', () => {
   });
 });
 
+el.btnCopyProfileTag?.addEventListener('click', async () => {
+  if (!state.userTag) return;
+  const full = `${state.nickname || state.username}#${state.userTag}`;
+  try {
+    await navigator.clipboard.writeText(full);
+    showToast(`Copiado: ${full}`);
+  } catch {
+    showToast(full);
+  }
+});
+
 el.formChangePassword.addEventListener('submit', (e) => {
   e.preventDefault();
   el.changePassError.classList.add('hidden');
+  const newPassword = el.inputNewPass.value;
+  const confirmPass = el.inputNewPassConfirm ? el.inputNewPassConfirm.value : newPassword;
+  if (newPassword !== confirmPass) {
+    el.changePassError.textContent = 'A confirmação da nova senha não confere.';
+    el.changePassError.classList.remove('hidden');
+    return;
+  }
+  const strength = evaluatePasswordStrength(newPassword, state.username);
+  if (!strength.ok) {
+    el.changePassError.textContent = strength.error;
+    el.changePassError.classList.remove('hidden');
+    return;
+  }
   sendWs({
     type: 'change-password',
     currentPassword: el.inputCurrentPass.value,
-    newPassword: el.inputNewPass.value
+    newPassword
   });
 });
 
@@ -5562,7 +6350,10 @@ el.btnLogout.addEventListener('click', () => {
   state.authToken = '';
   state.username = '';
   state.nickname = '';
+  state.userTag = '';
+  state.userEmail = '';
   state.role = 'user';
+  closeUserMiniProfile();
   state.intentionalDisconnect = true;
   audio.playCue('leave');
   rtc.closeAll();
@@ -6337,6 +7128,7 @@ window.addEventListener('keydown', (e) => {
 
   if (e.code === 'Escape') {
     closeContextMenu();
+    closeUserMiniProfile();
     [
       'modal-new-channel',
       'modal-edit-channel',

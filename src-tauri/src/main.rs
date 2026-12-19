@@ -810,23 +810,86 @@ fn cleanup_legacy_open_speak_install() {
             }
         }
 
-        if cleaned_any {
+        let mut shortcut_repaired = false;
+        if let (Some(exe_path), Ok(appdata)) = (&cur_exe, std::env::var("APPDATA")) {
+            let exe_lower = exe_path.to_string_lossy().to_lowercase();
+            let is_dev_build =
+                exe_lower.contains(r"\target\debug\") || exe_lower.contains(r"\target\release\");
+            if !is_dev_build {
+                let sm_programs = PathBuf::from(&appdata)
+                    .join("Microsoft")
+                    .join("Windows")
+                    .join("Start Menu")
+                    .join("Programs");
+                let sm_lnk = sm_programs.join("Ricardinho Speak.lnk");
+                if !sm_lnk.exists() {
+                    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                    let exe_str = exe_path.to_string_lossy().replace('\'', "''");
+                    let work_str = exe_path
+                        .parent()
+                        .map(|p| p.to_string_lossy().replace('\'', "''"))
+                        .unwrap_or_default();
+                    let sm_str = sm_lnk.to_string_lossy().replace('\'', "''");
+                    let ps_script = format!(
+                        "$ws = New-Object -ComObject WScript.Shell; \
+                         $s = $ws.CreateShortcut('{sm}'); \
+                         $s.TargetPath = '{exe}'; \
+                         $s.WorkingDirectory = '{work}'; \
+                         $s.IconLocation = '{exe},0'; \
+                         $s.Description = 'Ricardinho Speak'; \
+                         $s.Save(); \
+                         $desk = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Ricardinho Speak.lnk'; \
+                         if (-not (Test-Path $desk)) {{ \
+                           $d = $ws.CreateShortcut($desk); \
+                           $d.TargetPath = '{exe}'; \
+                           $d.WorkingDirectory = '{work}'; \
+                           $d.IconLocation = '{exe},0'; \
+                           $d.Description = 'Ricardinho Speak'; \
+                           $d.Save(); \
+                         }}",
+                        sm = sm_str,
+                        exe = exe_str,
+                        work = work_str
+                    );
+                    if let Ok(out) = Command::new("powershell")
+                        .args([
+                            "-NoProfile",
+                            "-NonInteractive",
+                            "-WindowStyle",
+                            "Hidden",
+                            "-Command",
+                            &ps_script,
+                        ])
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .output()
+                    {
+                        if out.status.success() {
+                            shortcut_repaired = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if cleaned_any || shortcut_repaired {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            let _ = Command::new("reg")
-                .args([
-                    "delete",
-                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Open Speak",
-                    "/f",
-                ])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output();
-            let _ = Command::new("reg")
-                .args(["delete", r"HKCU\Software\Open Speak", "/f"])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output();
+            if cleaned_any {
+                let _ = Command::new("reg")
+                    .args([
+                        "delete",
+                        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Open Speak",
+                        "/f",
+                    ])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output();
+                let _ = Command::new("reg")
+                    .args(["delete", r"HKCU\Software\Open Speak", "/f"])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output();
+            }
 
             unsafe {
-                // SHCNE_ASSOCCHANGED (0x08000000) força atualização do cache de ícones do Windows
+                // SHCNE_ASSOCCHANGED (0x08000000) força atualização do cache de ícones e busca do Windows
                 SHChangeNotify(0x0800_0000, 0, std::ptr::null(), std::ptr::null());
             }
         }

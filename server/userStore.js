@@ -89,7 +89,58 @@ function normalizeUsername(raw) {
   return raw.replace(/[\u0000-\u001F\u007F]/g, '').trim();
 }
 
-function validateUsernameAndPassword(username, password) {
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+const COMMON_WEAK_PASSWORDS = new Set([
+  '12345678',
+  '123456789',
+  'password',
+  'password1',
+  'senha123',
+  'qwerty123',
+  'abc12345',
+  'admin123',
+  'iloveyou',
+  '11111111'
+]);
+
+export function normalizeEmail(raw) {
+  if (typeof raw !== 'string') return '';
+  return raw.trim().toLowerCase().slice(0, 254);
+}
+
+export function validateEmail(raw) {
+  const email = normalizeEmail(raw);
+  if (!email || email.length < 6 || !EMAIL_REGEX.test(email)) {
+    return { ok: false, code: 'INVALID_EMAIL', error: 'Informe um e-mail válido.' };
+  }
+  return { ok: true, email };
+}
+
+// Política de senha forte: 8+ caracteres, maiúscula, minúscula, número e símbolo
+export function checkPasswordStrength(password, username = '') {
+  const weakError = {
+    ok: false,
+    code: 'WEAK_PASSWORD',
+    error: 'Senha fraca: use no mínimo 8 caracteres com letra maiúscula, minúscula, número e símbolo.'
+  };
+  if (typeof password !== 'string' || password.length < 8 || password.length > 64) return weakError;
+  if (!/[a-z]/.test(password) || !/[A-Z]/.test(password) || !/\d/.test(password) || !/[^A-Za-z0-9]/.test(password)) {
+    return weakError;
+  }
+  const lower = password.toLowerCase();
+  if (COMMON_WEAK_PASSWORDS.has(lower)) return weakError;
+  const user = String(username || '').trim().toLowerCase();
+  if (user.length >= 3 && lower.includes(user)) {
+    return { ok: false, code: 'WEAK_PASSWORD', error: 'A senha não pode conter o seu nome de usuário.' };
+  }
+  return { ok: true };
+}
+
+function randomDiscriminator() {
+  return String(crypto.randomInt(1, 10000)).padStart(4, '0');
+}
+
+function validateUsernameAndPassword(username, password, { strong = false } = {}) {
   const cleanName = normalizeUsername(username);
   if (cleanName.length < 3 || cleanName.length > 24) {
     return { ok: false, code: 'INVALID_USERNAME', error: 'O usuário deve ter entre 3 e 24 caracteres.' };
@@ -97,7 +148,10 @@ function validateUsernameAndPassword(username, password) {
   if (!/^[a-zA-Z0-9À-ÿ._ -]+$/.test(cleanName)) {
     return { ok: false, code: 'INVALID_USERNAME', error: 'Use apenas letras, números, espaço, ".", "_" ou "-".' };
   }
-  if (typeof password !== 'string' || password.length < 4 || password.length > 64) {
+  if (strong) {
+    const strength = checkPasswordStrength(password, cleanName);
+    if (!strength.ok) return strength;
+  } else if (typeof password !== 'string' || password.length < 4 || password.length > 64) {
     return { ok: false, code: 'INVALID_PASSWORD', error: 'A senha deve ter pelo menos 4 caracteres.' };
   }
   return { ok: true, cleanName, key: cleanName.toLowerCase() };
@@ -126,8 +180,10 @@ export class UserStore {
     adminToken = '',
     inviteCode = '',
     bootstrapAdmin = null,
-    defaultServerName = 'Ricardinho Speak Server'
+    defaultServerName = 'Ricardinho Speak Server',
+    strongPasswords = false
   } = {}) {
+    this.strongPasswords = Boolean(strongPasswords);
     this.databaseUrl = typeof databaseUrl === 'string' ? databaseUrl.trim() : '';
     this.filePath = filePath;
     this.adminToken = typeof adminToken === 'string' ? adminToken.trim() : '';
@@ -181,6 +237,19 @@ export class UserStore {
       `);
       await this.pool.query(`
         ALTER TABLE openspeak_users ADD COLUMN IF NOT EXISTS nickname TEXT;
+      `);
+      await this.pool.query(`
+        ALTER TABLE openspeak_users ADD COLUMN IF NOT EXISTS email TEXT;
+      `);
+      await this.pool.query(`
+        ALTER TABLE openspeak_users ADD COLUMN IF NOT EXISTS email_verified BOOLEAN NOT NULL DEFAULT FALSE;
+      `);
+      await this.pool.query(`
+        ALTER TABLE openspeak_users ADD COLUMN IF NOT EXISTS discriminator TEXT;
+      `);
+      await this.pool.query(`
+        CREATE UNIQUE INDEX IF NOT EXISTS openspeak_users_email_key
+          ON openspeak_users (email) WHERE email IS NOT NULL AND email <> '';
       `);
 
       await this.pool.query(`
@@ -304,7 +373,7 @@ export class UserStore {
       `);
 
       const usersRes = await this.pool.query(
-        'SELECT username_lower, username, nickname, password_hash, role, permissions, created_at FROM openspeak_users'
+        'SELECT username_lower, username, nickname, email, email_verified, discriminator, password_hash, role, permissions, created_at FROM openspeak_users'
       );
       for (const row of usersRes.rows) {
         let parsedPerms = null;
@@ -318,6 +387,9 @@ export class UserStore {
         this.accounts.set(row.username_lower, {
           username: row.username,
           nickname: cleanNick || row.username,
+          email: row.email ? normalizeEmail(String(row.email)) : '',
+          emailVerified: Boolean(row.email_verified),
+          discriminator: /^\d{4}$/.test(String(row.discriminator || '')) ? String(row.discriminator) : '',
           passwordHash: row.password_hash,
           role,
           permissions: role === 'mod' ? sanitizeModPermissions(parsedPerms) : null,
@@ -437,6 +509,9 @@ export class UserStore {
         const acc = {
           username: clean.slice(0, 24),
           nickname: clean.slice(0, 24),
+          email: '',
+          emailVerified: false,
+          discriminator: this._pickDiscriminator(clean.slice(0, 24)),
           passwordHash: hashPassword(String(this.bootstrapAdmin.password)),
           role: 'admin',
           permissions: null,
@@ -444,6 +519,24 @@ export class UserStore {
         };
         this.accounts.set(key, acc);
         await this.persistAccount(key, acc);
+      }
+    }
+
+    // Gera o código #0000 (estilo Discord) para contas antigas que ainda não têm
+    const missingTags = [];
+    for (const [key, acc] of this.accounts.entries()) {
+      if (!acc.discriminator) {
+        acc.discriminator = this._pickDiscriminator(acc.nickname || acc.username, key);
+        missingTags.push([key, acc]);
+      }
+    }
+    if (missingTags.length) {
+      if (this.pool) {
+        for (const [key, acc] of missingTags) {
+          await this.persistAccount(key, acc);
+        }
+      } else {
+        this.saveJson();
       }
     }
 
@@ -809,6 +902,9 @@ export class UserStore {
         this.accounts.set(key, {
           username: String(item.username),
           nickname: cleanNick || String(item.username),
+          email: item.email ? normalizeEmail(String(item.email)) : '',
+          emailVerified: Boolean(item.emailVerified),
+          discriminator: /^\d{4}$/.test(String(item.discriminator || '')) ? String(item.discriminator) : '',
           passwordHash: String(item.passwordHash),
           role,
           permissions: role === 'mod' ? sanitizeModPermissions(item.permissions) : null,
@@ -1002,11 +1098,24 @@ export class UserStore {
     const nickVal = (acc.nickname && String(acc.nickname).trim()) || acc.username;
     if (this.pool) {
       await this.pool.query(
-        `INSERT INTO openspeak_users (username_lower, username, nickname, password_hash, role, permissions, created_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)
+        `INSERT INTO openspeak_users (username_lower, username, nickname, email, email_verified, discriminator, password_hash, role, permissions, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
          ON CONFLICT (username_lower)
-         DO UPDATE SET username = EXCLUDED.username, nickname = EXCLUDED.nickname, password_hash = EXCLUDED.password_hash, role = EXCLUDED.role, permissions = EXCLUDED.permissions`,
-        [key, acc.username, nickVal, acc.passwordHash, acc.role, permsJson, acc.createdAt]
+         DO UPDATE SET username = EXCLUDED.username, nickname = EXCLUDED.nickname, email = EXCLUDED.email,
+                       email_verified = EXCLUDED.email_verified, discriminator = EXCLUDED.discriminator,
+                       password_hash = EXCLUDED.password_hash, role = EXCLUDED.role, permissions = EXCLUDED.permissions`,
+        [
+          key,
+          acc.username,
+          nickVal,
+          acc.email || null,
+          Boolean(acc.emailVerified),
+          acc.discriminator || null,
+          acc.passwordHash,
+          acc.role,
+          permsJson,
+          acc.createdAt
+        ]
       );
     } else {
       this.saveJson();
@@ -1086,16 +1195,78 @@ export class UserStore {
     }
   }
 
-  async register({ username, password, adminToken = '', inviteCode = '' }) {
-    const check = validateUsernameAndPassword(username, password);
+  // --- E-mail e código #0000 (discriminador estilo Discord) ---
+
+  isEmailTaken(email, excludeKey = null) {
+    const clean = normalizeEmail(email);
+    if (!clean) return false;
+    for (const [key, acc] of this.accounts.entries()) {
+      if (key !== excludeKey && acc.email && acc.email === clean) return true;
+    }
+    return false;
+  }
+
+  _isTagTaken(nickname, tag, excludeKey = null) {
+    const nickLower = String(nickname || '').toLowerCase();
+    for (const [key, acc] of this.accounts.entries()) {
+      if (key === excludeKey) continue;
+      if (String(acc.nickname || acc.username || '').toLowerCase() === nickLower && acc.discriminator === tag) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  _pickDiscriminator(nickname, excludeKey = null, preferred = '') {
+    if (preferred && /^\d{4}$/.test(preferred) && !this._isTagTaken(nickname, preferred, excludeKey)) {
+      return preferred;
+    }
+    for (let i = 0; i < 80; i++) {
+      const tag = randomDiscriminator();
+      if (!this._isTagTaken(nickname, tag, excludeKey)) return tag;
+    }
+    for (let n = 1; n < 10000; n++) {
+      const tag = String(n).padStart(4, '0');
+      if (!this._isTagTaken(nickname, tag, excludeKey)) return tag;
+    }
+    return randomDiscriminator();
+  }
+
+  getAccountPrivate(username) {
+    if (!username) return null;
+    const acc = this.accounts.get(String(username).toLowerCase());
+    if (!acc) return null;
+    return { email: acc.email || '', emailVerified: Boolean(acc.emailVerified) };
+  }
+
+  // Valida todos os dados do cadastro SEM criar a conta (usado antes de enviar o código por e-mail)
+  prepareRegistration({ username, nickname = '', email = '', password, confirmPassword, adminToken = '', inviteCode = '', requireEmail = false }) {
+    const check = validateUsernameAndPassword(username, password, { strong: this.strongPasswords });
     if (!check.ok) return check;
+    if (confirmPassword !== undefined && confirmPassword !== password) {
+      return { ok: false, code: 'PASSWORD_MISMATCH', error: 'As senhas digitadas não conferem.' };
+    }
+
+    const rawNick = typeof nickname === 'string' && nickname.trim() ? nickname : check.cleanName;
+    const nickCheck = validateNickname(rawNick);
+    if (!nickCheck.ok) return nickCheck;
 
     if (this.accounts.has(check.key)) {
       return { ok: false, code: 'USERNAME_TAKEN', error: 'Este nome de usuário já está cadastrado.' };
     }
 
-    const validAdminToken = Boolean(adminToken && this.adminToken && safeEquals(adminToken.trim(), this.adminToken));
-    if (adminToken && adminToken.trim() && !validAdminToken) {
+    let cleanEmail = '';
+    if (requireEmail || (typeof email === 'string' && email.trim())) {
+      const emailCheck = validateEmail(email);
+      if (!emailCheck.ok) return emailCheck;
+      cleanEmail = emailCheck.email;
+      if (this.isEmailTaken(cleanEmail)) {
+        return { ok: false, code: 'EMAIL_TAKEN', error: 'Este e-mail já está vinculado a outra conta.' };
+      }
+    }
+
+    const validAdminToken = Boolean(adminToken && this.adminToken && safeEquals(String(adminToken).trim(), this.adminToken));
+    if (adminToken && String(adminToken).trim() && !validAdminToken) {
       return { ok: false, code: 'INVALID_ADMIN_TOKEN', error: 'Código de Administrador inválido.' };
     }
 
@@ -1105,17 +1276,40 @@ export class UserStore {
       }
     }
 
-    const account = {
+    return {
+      ok: true,
+      key: check.key,
       username: check.cleanName,
-      nickname: check.cleanName,
+      nickname: nickCheck.cleanNick,
+      email: cleanEmail,
       passwordHash: hashPassword(password),
-      role: validAdminToken ? 'admin' : 'user',
+      role: validAdminToken ? 'admin' : 'user'
+    };
+  }
+
+  async createAccountFromRegistration(prep, { emailVerified = false } = {}) {
+    if (!prep?.key) return { ok: false, code: 'BAD_REQUEST', error: 'Cadastro inválido.' };
+    if (this.accounts.has(prep.key)) {
+      return { ok: false, code: 'USERNAME_TAKEN', error: 'Este nome de usuário já está cadastrado.' };
+    }
+    if (prep.email && this.isEmailTaken(prep.email)) {
+      return { ok: false, code: 'EMAIL_TAKEN', error: 'Este e-mail já está vinculado a outra conta.' };
+    }
+
+    const account = {
+      username: prep.username,
+      nickname: prep.nickname || prep.username,
+      email: prep.email || '',
+      emailVerified: Boolean(emailVerified && prep.email),
+      discriminator: this._pickDiscriminator(prep.nickname || prep.username),
+      passwordHash: prep.passwordHash,
+      role: prep.role === 'admin' ? 'admin' : 'user',
       permissions: null,
       createdAt: Date.now()
     };
 
-    this.accounts.set(check.key, account);
-    await this.persistAccount(check.key, account);
+    this.accounts.set(prep.key, account);
+    await this.persistAccount(prep.key, account);
 
     // Apenas o Admin do app entra automaticamente no servidor principal ('main').
     // Usuários comuns entram sem servidor e escolhem manualmente pelo botão "+" (convite ou criar grupo).
@@ -1125,13 +1319,19 @@ export class UserStore {
 
     return {
       ok: true,
-      token: this.signSessionToken(check.key),
+      token: this.signSessionToken(prep.key),
       user: this.serializeAccount(account)
     };
   }
 
+  async register({ username, nickname = '', email = '', password, adminToken = '', inviteCode = '' }) {
+    const prep = this.prepareRegistration({ username, nickname, email, password, adminToken, inviteCode });
+    if (!prep.ok) return prep;
+    return this.createAccountFromRegistration(prep, { emailVerified: false });
+  }
+
   async adminCreateAccount({ username, password, role = 'user' }) {
-    const check = validateUsernameAndPassword(username, password);
+    const check = validateUsernameAndPassword(username, password, { strong: this.strongPasswords });
     if (!check.ok) return check;
 
     if (!VALID_ROLES.has(role)) {
@@ -1144,6 +1344,9 @@ export class UserStore {
     const account = {
       username: check.cleanName,
       nickname: check.cleanName,
+      email: '',
+      emailVerified: false,
+      discriminator: this._pickDiscriminator(check.cleanName),
       passwordHash: hashPassword(password),
       role,
       permissions: role === 'mod' ? sanitizeModPermissions() : null,
@@ -1158,8 +1361,19 @@ export class UserStore {
 
   login({ username, password }) {
     const cleanName = normalizeUsername(username);
-    const key = cleanName.toLowerCase();
-    const account = this.accounts.get(key);
+    let key = cleanName.toLowerCase();
+    let account = this.accounts.get(key);
+    // Permite entrar também com o e-mail cadastrado
+    if (!account && cleanName.includes('@')) {
+      const email = normalizeEmail(cleanName);
+      for (const [k, acc] of this.accounts.entries()) {
+        if (acc.email && acc.email === email) {
+          key = k;
+          account = acc;
+          break;
+        }
+      }
+    }
     if (!account || !verifyPassword(password, account.passwordHash)) {
       return { ok: false, code: 'INVALID_CREDENTIALS', error: 'Usuário ou senha incorretos.' };
     }
@@ -1513,6 +1727,7 @@ export class UserStore {
       list.push({
         username: acc.username,
         nickname: acc.nickname || acc.username,
+        tag: acc.discriminator || '',
         role: details.role,
         roleName: details.roleName,
         roleColor: details.roleColor,
@@ -1691,15 +1906,20 @@ export class UserStore {
       return { ok: false, code: 'ACCOUNT_NOT_FOUND', error: 'Conta não encontrada.' };
     }
     acc.nickname = check.cleanNick;
+    // Mantém o mesmo #0000 sempre que possível; só troca se outra pessoa já usa esse nick com esse código
+    acc.discriminator = this._pickDiscriminator(check.cleanNick, key, acc.discriminator);
     await this.persistAccount(key, acc);
     return { ok: true, account: this.serializeAccount(acc) };
   }
 
   async resetPassword(username, newPassword) {
-    if (typeof newPassword !== 'string' || newPassword.length < 4 || newPassword.length > 64) {
+    const key = String(username || '').toLowerCase();
+    if (this.strongPasswords) {
+      const strength = checkPasswordStrength(newPassword, this.accounts.get(key)?.username || username);
+      if (!strength.ok) return strength;
+    } else if (typeof newPassword !== 'string' || newPassword.length < 4 || newPassword.length > 64) {
       return { ok: false, code: 'INVALID_PASSWORD', error: 'A nova senha deve ter pelo menos 4 caracteres.' };
     }
-    const key = String(username || '').toLowerCase();
     const acc = this.accounts.get(key);
     if (!acc) {
       return { ok: false, code: 'ACCOUNT_NOT_FOUND', error: 'Conta não encontrada.' };
@@ -1789,6 +2009,7 @@ export class UserStore {
       return {
         username: account.username,
         nickname: nick,
+        tag: account.discriminator || '',
         role: details.role,
         roleName: details.roleName,
         roleColor: details.roleColor,
@@ -1799,6 +2020,7 @@ export class UserStore {
     return {
       username: account.username,
       nickname: nick,
+      tag: account.discriminator || '',
       role: account.role,
       roleName: account.role === 'admin' ? 'Admin' : account.role === 'mod' ? 'Moderador' : 'Usuário',
       roleColor: account.role === 'admin' ? '#f59e0b' : account.role === 'mod' ? '#38bdf8' : '',

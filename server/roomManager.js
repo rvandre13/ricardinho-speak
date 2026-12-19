@@ -271,6 +271,8 @@ export class RoomManager {
       roleColor = '',
       permissions = null,
       username = null,
+      tag = '',
+      memberSince = null,
       channelId = null,
       password = ''
     } = {}
@@ -296,6 +298,8 @@ export class RoomManager {
       id,
       username: username || nickname,
       nickname,
+      tag: /^\d{4}$/.test(String(tag || '')) ? String(tag) : '',
+      memberSince: Number(memberSince) || Date.now(),
       ip,
       serverId: sid, // servidor sendo visualizado atualmente
       voiceServerId: targetChannelId ? sid : null, // servidor onde está conectado em voz (ou null)
@@ -1073,12 +1077,15 @@ export class RoomManager {
     };
   }
 
-  updateNickname(userId, rawNickname) {
+  updateNickname(userId, rawNickname, tag = null) {
     const user = this.users.get(userId);
     if (!user) return null;
     const cleaned = sanitizeText(rawNickname, MAX_NICKNAME_LENGTH, '');
     if (!cleaned) return null;
     user.nickname = cleaned;
+    if (tag !== null && /^\d{4}$/.test(String(tag))) {
+      user.tag = String(tag);
+    }
     return this.serializeUser(user);
   }
 
@@ -1184,6 +1191,9 @@ export class RoomManager {
       id: user.id,
       username: user.username || user.nickname,
       nickname: user.nickname,
+      tag: user.tag || '',
+      memberSince: user.memberSince || user.joinedAt || Date.now(),
+      joinedAt: user.joinedAt || Date.now(),
       serverId: user.serverId || null,
       voiceServerId: user.voiceServerId || null,
       role: user.role,
