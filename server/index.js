@@ -242,7 +242,7 @@ export function createOpenSpeakServer(overrides = {}) {
     }
 
     if (reqUrl.pathname === '/api/updates/latest.json' && req.method === 'GET') {
-      const repo = (process.env.GITHUB_REPO || 'rvandre13/open-speak').trim();
+      const repo = (process.env.GITHUB_REPO || 'rvandre13/ricardinho-speak').trim();
       const ghToken = (process.env.GITHUB_TOKEN || '').trim();
       const headers = {
         'User-Agent': 'Open-Speak-Updater',
@@ -284,7 +284,7 @@ export function createOpenSpeakServer(overrides = {}) {
     }
 
     if (reqUrl.pathname === '/api/updates/download' && req.method === 'GET') {
-      const repo = (process.env.GITHUB_REPO || 'rvandre13/open-speak').trim();
+      const repo = (process.env.GITHUB_REPO || 'rvandre13/ricardinho-speak').trim();
       const ghToken = (process.env.GITHUB_TOKEN || '').trim();
       const headers = {
         'User-Agent': 'Open-Speak-Updater',

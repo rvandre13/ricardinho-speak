@@ -6,11 +6,11 @@
 <p align="center">Comunicador de voz <strong>superleve</strong> para jogar com amigos — Web + App Desktop Windows.</p>
 
 <p align="center">
-  <a href="https://github.com/rvandre13/open-speak/releases/latest/download/Ricardinho-Speak-Installer.exe">
+  <a href="https://github.com/rvandre13/ricardinho-speak/releases/latest/download/Ricardinho-Speak-Installer.exe">
     <strong>⬇️ Baixar Instalador para Windows (Ricardinho-Speak-Installer.exe)</strong>
   </a>
   &nbsp;•&nbsp;
-  <a href="https://github.com/rvandre13/open-speak/releases/latest">Ver última versão (Releases)</a>
+  <a href="https://github.com/rvandre13/ricardinho-speak/releases/latest">Ver última versão (Releases)</a>
 </p>
 
 ---

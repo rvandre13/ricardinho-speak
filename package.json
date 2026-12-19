@@ -1,5 +1,5 @@
 {
-  "name": "open-speak",
+  "name": "ricardinho-speak",
   "version": "3.0.1",
   "description": "Ricardinho Speak — Comunicador de voz superleve para jogos (Web + Servidor Node.js + WebRTC Opus)",
   "type": "module",
