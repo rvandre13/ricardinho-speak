@@ -3,7 +3,8 @@ import { RtcManager } from './rtc.js?v=30';
 
 const PREFS_KEY = 'openspeak_prefs_v1';
 const AUDIO_MIGRATION_VERSION = 4;
-const DEFAULT_CLOUD_SERVER = 'https://open-speak.onrender.com';
+const LEGACY_CLOUD_SERVER = 'https://open-speak.onrender.com';
+const DEFAULT_CLOUD_SERVER = 'https://ricardinho-speak.onrender.com';
 const IS_TAURI = Boolean(
   window.__TAURI__?.core ||
     window.location.hostname === 'tauri.localhost' ||
@@ -88,6 +89,48 @@ function loadPrefs() {
         }
       }
       merged.audioMigrationVersion = AUDIO_MIGRATION_VERSION;
+      try {
+        localStorage.setItem(PREFS_KEY, JSON.stringify(merged));
+      } catch {}
+    }
+    // Migração automática do domínio antigo (open-speak.onrender.com -> ricardinho-speak.onrender.com)
+    let domainMigrated = false;
+    const isLegacyCloud = (u) =>
+      typeof u === 'string' && /^https?:\/\/open-speak\.onrender\.com\/?$/i.test(u.trim());
+    if (isLegacyCloud(merged.serverUrl)) {
+      merged.serverUrl = DEFAULT_CLOUD_SERVER;
+      domainMigrated = true;
+    }
+    if (merged.sessionsByServer?.[LEGACY_CLOUD_SERVER]) {
+      if (!merged.sessionsByServer[DEFAULT_CLOUD_SERVER]) {
+        merged.sessionsByServer[DEFAULT_CLOUD_SERVER] = merged.sessionsByServer[LEGACY_CLOUD_SERVER];
+      }
+      delete merged.sessionsByServer[LEGACY_CLOUD_SERVER];
+      domainMigrated = true;
+    }
+    if (merged.credentialsByServer?.[LEGACY_CLOUD_SERVER]) {
+      if (!merged.credentialsByServer[DEFAULT_CLOUD_SERVER]) {
+        merged.credentialsByServer[DEFAULT_CLOUD_SERVER] = merged.credentialsByServer[LEGACY_CLOUD_SERVER];
+      }
+      delete merged.credentialsByServer[LEGACY_CLOUD_SERVER];
+      domainMigrated = true;
+    }
+    if (merged.lastServerByOrigin?.[LEGACY_CLOUD_SERVER]) {
+      if (!merged.lastServerByOrigin[DEFAULT_CLOUD_SERVER]) {
+        merged.lastServerByOrigin[DEFAULT_CLOUD_SERVER] = merged.lastServerByOrigin[LEGACY_CLOUD_SERVER];
+      }
+      delete merged.lastServerByOrigin[LEGACY_CLOUD_SERVER];
+      domainMigrated = true;
+    }
+    if (Array.isArray(merged.bookmarks)) {
+      for (const bm of merged.bookmarks) {
+        if (bm && isLegacyCloud(bm.url)) {
+          bm.url = DEFAULT_CLOUD_SERVER;
+          domainMigrated = true;
+        }
+      }
+    }
+    if (domainMigrated) {
       try {
         localStorage.setItem(PREFS_KEY, JSON.stringify(merged));
       } catch {}

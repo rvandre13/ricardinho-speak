@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: open-speak
+    name: ricardinho-speak
     runtime: node
     plan: free
     buildCommand: npm install --omit=dev
