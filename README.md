@@ -1,16 +1,16 @@
 <p align="center">
-  <img src="./public/assets/logo.png" width="96" alt="Open Speak Logo" />
+  <img src="./public/assets/logo.png" width="96" alt="Ricardinho Speak Logo" />
 </p>
 
-<h1 align="center">Open Speak</h1>
+<h1 align="center">Ricardinho Speak</h1>
 <p align="center">Comunicador de voz <strong>superleve</strong> para jogar com amigos — Web + App Desktop Windows.</p>
 
 <p align="center">
-  <a href="https://github.com/rvandre13/open-speak/releases/latest/download/Open-Speak-Installer.exe">
-    <strong>⬇️ Baixar Instalador para Windows (Open-Speak-Installer.exe)</strong>
+  <a href="https://github.com/rvandre13/open-speak/releases/latest/download/Ricardinho-Speak-Installer.exe">
+    <strong>⬇️ Baixar Instalador para Windows (Ricardinho-Speak-Installer.exe)</strong>
   </a>
   &nbsp;•&nbsp;
-  <a href="https://github.com/rvandre13/open-speak/releases/latest">Ver todas as versões (Releases)</a>
+  <a href="https://github.com/rvandre13/open-speak/releases/latest">Ver última versão (Releases)</a>
 </p>
 
 ---
@@ -48,3 +48,11 @@ Abra `http://localhost:3000`. O **Token de Administrador** (`ADMIN_TOKEN`) apare
 - `INVITE_CODE` *(opcional)*: se definir um valor, somente amigos com esse código conseguem criar conta no servidor.
 - `ADMIN_USERNAME` e `ADMIN_PASSWORD` *(opcional)*: cria automaticamente sua conta de administrador na inicialização (útil no plano Free do Render, cujo disco reinicia após hibernação).
 - `SERVER_NAME`: nome exibido na barra superior.
+
+---
+
+## Assinatura de Código & Licença
+
+- **Licença:** [MIT License](./LICENSE)
+- **Política de Assinatura de Código:** [CODE_SIGNING_POLICY.md](./CODE_SIGNING_POLICY.md)
+- *Free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org).*
