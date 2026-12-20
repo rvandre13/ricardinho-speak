@@ -1,9 +1,265 @@
 use serde::Serialize;
+#[cfg(target_os = "windows")]
+use std::collections::{HashMap, HashSet};
+#[cfg(target_os = "windows")]
+use std::ffi::c_void;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
 };
 use tauri::ipc::{Channel, InvokeResponseBody};
+
+#[derive(Clone, Serialize)]
+pub struct CaptureStartResult {
+    pub audio_mode: String, // "app_isolated" | "system_exclude_call" | "none"
+    pub audio_label: String,
+    pub target_pid: u32,
+    pub excluded_pid: u32,
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct NtUnicodeString {
+    length: u16,
+    maximum_length: u16,
+    buffer: *const u16,
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct NtSystemProcessInformation {
+    next_entry_offset: u32,
+    number_of_threads: u32,
+    working_set_private_size: i64,
+    hard_fault_count: u32,
+    number_of_threads_high_watermark: u32,
+    cycle_time: u64,
+    create_time: i64,
+    user_time: i64,
+    kernel_time: i64,
+    image_name: NtUnicodeString,
+    base_priority: i32,
+    unique_process_id: usize,
+    inherited_from_unique_process_id: usize,
+}
+
+#[cfg(target_os = "windows")]
+#[link(name = "ntdll")]
+extern "system" {
+    fn NtQuerySystemInformation(
+        system_information_class: u32,
+        system_information: *mut c_void,
+        system_information_length: u32,
+        return_length: *mut u32,
+    ) -> i32;
+}
+
+#[cfg(target_os = "windows")]
+#[derive(Clone)]
+struct ProcEntry {
+    pid: u32,
+    ppid: u32,
+    name: String, // lowercase (ex: "msedgewebview2.exe")
+}
+
+/// Captura snapshot leve de todos os processos do Windows (PID, PPID, nome do executável).
+#[cfg(target_os = "windows")]
+fn snapshot_windows_processes() -> Vec<ProcEntry> {
+    let mut buf_len: usize = 1024 * 1024;
+    for _ in 0..6 {
+        let mut buf: Vec<u8> = vec![0u8; buf_len];
+        let mut ret_len: u32 = 0;
+        let status = unsafe {
+            NtQuerySystemInformation(
+                5,
+                buf.as_mut_ptr() as *mut c_void,
+                buf.len() as u32,
+                &mut ret_len,
+            )
+        };
+        if status == 0 {
+            let mut result = Vec::new();
+            let buf_start = buf.as_ptr() as usize;
+            let buf_end = buf_start + buf.len();
+            let entry_size = std::mem::size_of::<NtSystemProcessInformation>();
+            let mut offset: usize = 0;
+
+            while offset.saturating_add(entry_size) <= buf.len() {
+                let spi = unsafe {
+                    std::ptr::read_unaligned(
+                        buf.as_ptr().add(offset) as *const NtSystemProcessInformation
+                    )
+                };
+                let pid = spi.unique_process_id as u32;
+                let ppid = spi.inherited_from_unique_process_id as u32;
+
+                let mut name = String::new();
+                let ptr_addr = spi.image_name.buffer as usize;
+                let byte_len = spi.image_name.length as usize;
+                if ptr_addr >= buf_start
+                    && byte_len >= 2
+                    && byte_len <= 1024
+                    && (ptr_addr % 2 == 0)
+                    && ptr_addr
+                        .checked_add(byte_len)
+                        .map(|end| end <= buf_end)
+                        .unwrap_or(false)
+                {
+                    let slice = unsafe {
+                        std::slice::from_raw_parts(spi.image_name.buffer, byte_len / 2)
+                    };
+                    name = String::from_utf16_lossy(slice).to_lowercase();
+                }
+
+                result.push(ProcEntry { pid, ppid, name });
+
+                let step = spi.next_entry_offset as usize;
+                if step == 0 {
+                    break;
+                }
+                match offset.checked_add(step) {
+                    Some(next) if next > offset => offset = next,
+                    _ => break,
+                }
+            }
+            return result;
+        }
+        buf_len = (buf_len * 2).max((ret_len as usize).saturating_add(65536));
+    }
+    Vec::new()
+}
+
+/// Coleta todos os PIDs da árvore do próprio Ricardinho Speak (host + WebView2 Browser + AudioService).
+#[cfg(target_os = "windows")]
+fn collect_descendant_pids(procs: &[ProcEntry], root_pid: u32) -> HashSet<u32> {
+    let mut tree = HashSet::new();
+    tree.insert(root_pid);
+    loop {
+        let mut added = false;
+        for p in procs {
+            if tree.contains(&p.ppid) && !tree.contains(&p.pid) {
+                tree.insert(p.pid);
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+    tree
+}
+
+/// Consulta as sessões de áudio reais do Windows (IAudioSessionManager2) para descobrir qual PID
+/// da nossa árvore (ex: msedgewebview2.exe AudioService) está reproduzindo o áudio da call agora.
+/// Retorna `(pid, is_active_session)`.
+#[cfg(target_os = "windows")]
+fn find_self_audio_session_pid(self_tree: &HashSet<u32>) -> Option<(u32, bool)> {
+    use wasapi::{initialize_mta, DeviceEnumerator, Direction, SessionState};
+
+    let _ = initialize_mta();
+    let enumerator = DeviceEnumerator::new().ok()?;
+    let mut inactive_match: Option<u32> = None;
+
+    let mut check_device = |device: wasapi::Device| -> Option<u32> {
+        let mgr = device.get_iaudiosessionmanager().ok()?;
+        let sess_enum = mgr.get_audiosessionenumerator().ok()?;
+        let count = sess_enum.get_count().unwrap_or(0);
+        for idx in 0..count {
+            let Ok(ctrl) = sess_enum.get_session(idx) else {
+                continue;
+            };
+            let Ok(spid) = ctrl.get_process_id() else {
+                continue;
+            };
+            if spid == 0 || !self_tree.contains(&spid) {
+                continue;
+            }
+            if let Ok(SessionState::Active) = ctrl.get_state() {
+                return Some(spid);
+            }
+            if inactive_match.is_none() {
+                inactive_match = Some(spid);
+            }
+        }
+        None
+    };
+
+    if let Ok(default_dev) = enumerator.get_default_device(Direction::Render) {
+        if let Some(active_pid) = check_device(default_dev) {
+            return Some((active_pid, true));
+        }
+    }
+
+    if let Ok(collection) = enumerator.get_device_collection(Direction::Render) {
+        let dev_count = collection.get_nbr_devices().unwrap_or(0);
+        for d_idx in 0..dev_count {
+            if let Ok(dev) = collection.get_device_at_index(d_idx) {
+                if let Some(active_pid) = check_device(dev) {
+                    return Some((active_pid, true));
+                }
+            }
+        }
+    }
+
+    inactive_match.map(|pid| (pid, false))
+}
+
+/// Resolve o melhor PID para EXCLUIR no WASAPI Process Loopback (Tela Inteira):
+/// 1) PID exato da sessão de áudio ativa/inativa do nosso WebView2 (AudioService);
+/// 2) PID do processo msedgewebview2.exe pai (filho direto do Ricardinho Speak);
+/// 3) Fallback: PID do próprio open-speak-desktop.exe.
+#[cfg(target_os = "windows")]
+fn resolve_self_audio_exclude_pid(procs: &[ProcEntry]) -> (u32, bool) {
+    let self_pid = std::process::id();
+    let self_tree = collect_descendant_pids(procs, self_pid);
+
+    if let Some((session_pid, is_active)) = find_self_audio_session_pid(&self_tree) {
+        return (session_pid, is_active);
+    }
+
+    // Sem sessão WASAPI ainda: aponta diretamente para o processo-raiz do WebView2
+    // (pai imediato do AudioService) em vez do host Rust que não reproduz áudio.
+    if let Some(wv_browser) = procs
+        .iter()
+        .find(|p| p.ppid == self_pid && p.name == "msedgewebview2.exe")
+    {
+        return (wv_browser.pid, false);
+    }
+
+    (self_pid, false)
+}
+
+/// Para apps multi-processo (Chrome, Edge, Electron, jogos com subprocessos), sobe na cadeia de
+/// pais enquanto o executável tiver o MESMO nome (parando antes de explorer.exe/steam.exe),
+/// garantindo que INCLUDE_TARGET_PROCESS_TREE alcance o AudioService do aplicativo escolhido.
+#[cfg(target_os = "windows")]
+fn resolve_window_root_pid(procs: &[ProcEntry], win_pid: u32) -> u32 {
+    if win_pid == 0 {
+        return 0;
+    }
+    let by_pid: HashMap<u32, &ProcEntry> = procs.iter().map(|p| (p.pid, p)).collect();
+    let Some(start) = by_pid.get(&win_pid) else {
+        return win_pid;
+    };
+    let target_name = start.name.as_str();
+    if target_name.is_empty() {
+        return win_pid;
+    }
+    let mut cur = win_pid;
+    for _ in 0..8 {
+        let Some(entry) = by_pid.get(&cur) else {
+            break;
+        };
+        if entry.ppid == 0 || entry.ppid == cur {
+            break;
+        }
+        match by_pid.get(&entry.ppid) {
+            Some(parent) if parent.name == target_name => cur = parent.pid,
+            _ => break,
+        }
+    }
+    cur
+}
 
 #[derive(Clone, Serialize)]
 pub struct CaptureSourceInfo {
@@ -144,6 +400,8 @@ pub fn list_sources_blocking() -> Result<Vec<CaptureSourceInfo>, String> {
 
     let mut results: Vec<CaptureSourceInfo> = Vec::new();
     let self_pid = std::process::id();
+    let procs = snapshot_windows_processes();
+    let self_tree = collect_descendant_pids(&procs, self_pid);
 
     if let Ok(monitors) = Monitor::all() {
         for (idx, mon) in monitors.into_iter().enumerate() {
@@ -189,7 +447,7 @@ pub fn list_sources_blocking() -> Result<Vec<CaptureSourceInfo>, String> {
                 continue;
             }
             let pid = win.pid().unwrap_or(0);
-            if pid == 0 || pid == self_pid {
+            if pid == 0 || self_tree.contains(&pid) {
                 continue;
             }
             let title = win.title().unwrap_or_default().trim().to_string();
@@ -251,67 +509,126 @@ pub fn list_sources_blocking() -> Result<Vec<CaptureSourceInfo>, String> {
 }
 
 #[cfg(target_os = "windows")]
-fn run_wasapi_loopback_thread(
-    stop_flag: Arc<AtomicBool>,
-    target_pid: u32,
+fn init_process_loopback_pipeline(
+    pid: u32,
     include_tree: bool,
-    on_audio: Channel<InvokeResponseBody>,
-) {
-    use wasapi::{initialize_mta, AudioClient, Direction, SampleType, StreamMode, WaveFormat};
+) -> Result<(wasapi::AudioClient, wasapi::Handle, wasapi::AudioCaptureClient), String> {
+    use wasapi::{AudioClient, Direction, SampleType, StreamMode, WaveFormat};
 
-    let _ = initialize_mta();
-
-    let mut audio_client = match AudioClient::new_application_loopback_client(target_pid, include_tree) {
-        Ok(c) => c,
-        Err(_) => {
-            // Fallback: se modo de app específico falhar, tenta excluir o próprio Ricardinho Speak (sem eco da call)
-            if include_tree {
-                match AudioClient::new_application_loopback_client(std::process::id(), false) {
-                    Ok(c) => c,
-                    Err(_) => return,
-                }
-            } else {
-                return;
-            }
-        }
-    };
+    let mut audio_client = AudioClient::new_application_loopback_client(pid, include_tree)
+        .map_err(|e| format!("{:?}", e))?;
 
     let desired_format = WaveFormat::new(32, 32, SampleType::Float, 48_000, 2, None);
     let stream_mode = StreamMode::EventsShared {
         autoconvert: true,
-        buffer_duration_hns: 200_000, // 20 ms
+        buffer_duration_hns: 0,
     };
 
-    if audio_client
+    audio_client
         .initialize_client(&desired_format, Direction::Capture, stream_mode, None)
-        .is_err()
-    {
-        return;
-    }
+        .map_err(|e| format!("{:?}", e))?;
 
-    let event_handle = match audio_client.set_get_eventhandle() {
-        Ok(h) => h,
-        Err(_) => return,
-    };
+    let event_handle = audio_client
+        .set_get_eventhandle()
+        .map_err(|e| format!("{:?}", e))?;
 
-    let capture_client = match audio_client.get_audiocaptureclient() {
-        Ok(c) => c,
-        Err(_) => return,
-    };
+    let capture_client = audio_client
+        .get_audiocaptureclient()
+        .map_err(|e| format!("{:?}", e))?;
 
-    if audio_client.start_stream().is_err() {
-        return;
-    }
+    audio_client
+        .start_stream()
+        .map_err(|e| format!("{:?}", e))?;
+
+    Ok((audio_client, event_handle, capture_client))
+}
+
+#[cfg(target_os = "windows")]
+fn run_wasapi_loopback_thread(
+    stop_flag: Arc<AtomicBool>,
+    initial_pid: u32,
+    include_tree: bool,
+    initial_locked_session: bool,
+    on_audio: Channel<InvokeResponseBody>,
+) {
+    use std::time::{Duration, Instant};
+    use wasapi::initialize_mta;
+
+    let _ = initialize_mta();
+
+    let mut current_pid = initial_pid;
+    let mut current_include = include_tree;
+    let mut locked_to_active_session = initial_locked_session;
+
+    let (mut audio_client, mut event_handle, mut capture_client) =
+        match init_process_loopback_pipeline(current_pid, current_include) {
+            Ok(parts) => parts,
+            Err(_) => {
+                // Fallback seguro: se captura isolada de janela falhar (ex: app elevado/protegido),
+                // exclui o PID exato do AudioService do WebView2 para nunca vazar a call.
+                if current_include {
+                    let procs = snapshot_windows_processes();
+                    let (exclude_pid, is_active) = resolve_self_audio_exclude_pid(&procs);
+                    current_pid = exclude_pid;
+                    current_include = false;
+                    locked_to_active_session = is_active;
+                    match init_process_loopback_pipeline(current_pid, false) {
+                        Ok(parts) => parts,
+                        Err(_) => return,
+                    }
+                } else {
+                    return;
+                }
+            }
+        };
 
     let block_align: usize = 2 * 4; // stereo * f32 (8 bytes por frame)
     let mut raw_buf = vec![0u8; 4096 * block_align];
+    let mut last_recheck = Instant::now();
 
     while !stop_flag.load(Ordering::Relaxed) {
+        // Se estamos em modo "excluir call" (Tela Inteira) e o AudioService do WebView2 ainda não tinha
+        // sessão ativa quando a live começou, monitora até encontrar o PID exato da sessão de voz e
+        // reconecta o filtro WASAPI nele automaticamente (elimina eco mesmo se alguém falar depois).
+        if !current_include
+            && !locked_to_active_session
+            && last_recheck.elapsed() >= Duration::from_millis(1500)
+        {
+            last_recheck = Instant::now();
+            let procs = snapshot_windows_processes();
+            let self_tree = collect_descendant_pids(&procs, std::process::id());
+            if let Some((active_pid, true)) = find_self_audio_session_pid(&self_tree) {
+                if active_pid != current_pid {
+                    if let Ok((new_client, new_ev, new_cap)) =
+                        init_process_loopback_pipeline(active_pid, false)
+                    {
+                        let _ = audio_client.stop_stream();
+                        audio_client = new_client;
+                        event_handle = new_ev;
+                        capture_client = new_cap;
+                        current_pid = active_pid;
+                    }
+                }
+                locked_to_active_session = true;
+            }
+        }
+
         let _ = event_handle.wait_for_event(50);
         if stop_flag.load(Ordering::Relaxed) {
             break;
         }
         loop {
+            let next_frames = match capture_client.get_next_packet_size() {
+                Ok(Some(n)) if n > 0 => n as usize,
+                _ => break,
+            };
+            let needed_bytes = next_frames.saturating_mul(block_align);
+            if needed_bytes == 0 {
+                break;
+            }
+            if raw_buf.len() < needed_bytes {
+                raw_buf.resize(needed_bytes, 0);
+            }
             match capture_client.read_from_device(&mut raw_buf) {
                 Ok((frames_read, info)) => {
                     if frames_read == 0 {
@@ -488,7 +805,7 @@ pub fn start_capture_session(
     target_pid: u32,
     on_video: Channel<InvokeResponseBody>,
     on_audio: Channel<InvokeResponseBody>,
-) -> Result<(), String> {
+) -> Result<CaptureStartResult, String> {
     state.stop_active();
 
     let stop_flag = Arc::new(AtomicBool::new(false));
@@ -512,21 +829,44 @@ pub fn start_capture_session(
         run_video_capture_thread(video_stop, video_quality, kind_for_video, source_id, on_video);
     });
 
-    if capture_audio {
-        let audio_stop = Arc::clone(&stop_flag);
-        // Se for janela de jogo/app específico -> captura SÓ aquele aplicativo (INCLUDE_TARGET_PROCESS_TREE).
-        // Se for tela inteira -> captura todo o PC EXCLUINDO o Ricardinho Speak (EXCLUDE_TARGET_PROCESS_TREE -> ZERO eco da call!).
-        let (audio_pid, include_tree) = if kind == "window" && target_pid > 0 {
-            (target_pid, true)
-        } else {
-            (std::process::id(), false)
-        };
-        std::thread::spawn(move || {
-            run_wasapi_loopback_thread(audio_stop, audio_pid, include_tree, on_audio);
+    if !capture_audio {
+        return Ok(CaptureStartResult {
+            audio_mode: "none".to_string(),
+            audio_label: "Sem áudio".to_string(),
+            target_pid: 0,
+            excluded_pid: 0,
         });
     }
 
-    Ok(())
+    let procs = snapshot_windows_processes();
+    let self_tree = collect_descendant_pids(&procs, std::process::id());
+    let audio_stop = Arc::clone(&stop_flag);
+
+    if kind == "window" && target_pid > 0 && !self_tree.contains(&target_pid) {
+        let root_pid = resolve_window_root_pid(&procs, target_pid);
+        std::thread::spawn(move || {
+            run_wasapi_loopback_thread(audio_stop, root_pid, true, true, on_audio);
+        });
+        Ok(CaptureStartResult {
+            audio_mode: "app_isolated".to_string(),
+            audio_label: "Áudio isolado do app".to_string(),
+            target_pid: root_pid,
+            excluded_pid: 0,
+        })
+    } else {
+        // Tela inteira: exclui o PID exato do AudioService do WebView2 (detectado via IAudioSessionManager2)
+        // para que as vozes da call do Ricardinho Speak nunca entrem na transmissão.
+        let (exclude_pid, locked_active) = resolve_self_audio_exclude_pid(&procs);
+        std::thread::spawn(move || {
+            run_wasapi_loopback_thread(audio_stop, exclude_pid, false, locked_active, on_audio);
+        });
+        Ok(CaptureStartResult {
+            audio_mode: "system_exclude_call".to_string(),
+            audio_label: "Áudio do PC (call excluída)".to_string(),
+            target_pid: 0,
+            excluded_pid: exclude_pid,
+        })
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -541,6 +881,6 @@ pub fn start_capture_session(
     _target_pid: u32,
     _on_video: Channel<InvokeResponseBody>,
     _on_audio: Channel<InvokeResponseBody>,
-) -> Result<(), String> {
+) -> Result<CaptureStartResult, String> {
     Err("Captura nativa disponível apenas no Windows Desktop.".to_string())
 }

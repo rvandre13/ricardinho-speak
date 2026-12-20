@@ -2,7 +2,7 @@
 
 mod native_capture;
 
-use native_capture::{CaptureSourceInfo, NativeCaptureState};
+use native_capture::{CaptureSourceInfo, CaptureStartResult, NativeCaptureState};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
@@ -731,7 +731,7 @@ fn start_native_screen_capture(
     target_pid: u32,
     on_video: Channel<InvokeResponseBody>,
     on_audio: Channel<InvokeResponseBody>,
-) -> Result<(), String> {
+) -> Result<CaptureStartResult, String> {
     native_capture::start_capture_session(
         &capture_state,
         kind,

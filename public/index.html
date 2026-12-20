@@ -254,7 +254,7 @@
         <span id="telemetry-cpu" class="telemetry-item" title="Uso de CPU do sistema">CPU: --%</span>
         <span id="telemetry-ram" class="telemetry-item" title="Uso de Memória RAM">RAM: --</span>
       </div>
-      <span class="telemetry-brand">Ricardinho Speak v3.1.0</span>
+      <span class="telemetry-brand">Ricardinho Speak v3.1.1</span>
     </footer>
   </div>
 
@@ -979,7 +979,7 @@
           </div>
           <div class="row-between">
             <span class="muted-text">Versão</span>
-            <span class="mono-badge">v3.1.0</span>
+            <span class="mono-badge">v3.1.1</span>
           </div>
         </div>
 
@@ -1288,6 +1288,11 @@
           <span id="screen-audio-label">Compartilhar áudio da tela / jogo (excluindo vozes da call automaticamente)</span>
         </label>
 
+        <label id="screen-anti-echo-field" class="checkbox-row" title="Útil se você usa VoiceMeeter, SteelSeries Sonar ou navegador: atenua automaticamente o som da live enquanto alguém fala na call">
+          <input id="check-screen-anti-echo" type="checkbox" />
+          <span class="muted-text" style="font-size: 12px;">Proteção extra anti-eco (apenas se usar VoiceMeeter / Sonar / mixer virtual)</span>
+        </label>
+
         <div class="panel-box">
           <div class="row-between">
             <span class="muted-text" style="font-size: 12px;">Estimativa por espectador (H.264 nítido desde o 1º frame)</span>
@@ -1315,6 +1320,6 @@
   <!-- Toast de Notificação -->
   <div id="toast" class="toast hidden" role="status"></div>
 
-  <script type="module" src="/js/app.js?v=31"></script>
+  <script type="module" src="/js/app.js?v=32"></script>
 </body>
 </html>

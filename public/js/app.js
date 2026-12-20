@@ -1,4 +1,4 @@
-import { AudioEngine } from './audio.js?v=27';
+import { AudioEngine } from './audio.js?v=28';
 import { RtcManager } from './rtc.js?v=30';
 
 const PREFS_KEY = 'openspeak_prefs_v1';
@@ -403,6 +403,8 @@ const el = {
   screenAudioField: document.getElementById('screen-audio-field'),
   screenAudioLabel: document.getElementById('screen-audio-label'),
   checkScreenAudio: document.getElementById('check-screen-audio'),
+  screenAntiEchoField: document.getElementById('screen-anti-echo-field'),
+  checkScreenAntiEcho: document.getElementById('check-screen-anti-echo'),
   screenQualityHint: document.getElementById('screen-quality-hint'),
   btnFallbackBrowserPicker: document.getElementById('btn-fallback-browser-picker'),
   btnStartScreenSubmit: document.getElementById('btn-start-screen-submit'),
@@ -707,6 +709,10 @@ const state = {
   screenResolution: '720p',
   screenFps: 30,
   screenHasAudio: true,
+  screenAudioLabel: '',
+  screenAntiEchoTimer: null,
+  browserScreenAudioCtx: null,
+  browserRawAudioTrack: null,
   screenWatchers: new Set(),
   watchingStreamerId: null,
   watchingStream: null,
@@ -5080,6 +5086,9 @@ function syncScreenModalUi() {
   if (el.screenAudioField) {
     el.screenAudioField.classList.toggle('hidden', state.screenModalEditMode);
   }
+  if (el.screenAntiEchoField) {
+    el.screenAntiEchoField.classList.toggle('hidden', state.screenModalEditMode);
+  }
 }
 
 function openScreenShareModal(editMode = false) {
@@ -5176,7 +5185,9 @@ function renderScreenStage() {
   if (state.screenSharing && state.screenStream) {
     el.screenStage.classList.remove('hidden');
     el.screenStageTitle.textContent = 'Sua transmissão (prévia)';
-    el.screenStageMeta.textContent = `${state.screenResolution} • ${state.screenFps} FPS`;
+    el.screenStageMeta.textContent = state.screenAudioLabel
+      ? `${state.screenResolution} • ${state.screenFps} FPS • ${state.screenAudioLabel}`
+      : `${state.screenResolution} • ${state.screenFps} FPS`;
     const count = state.screenWatchers.size;
     el.screenStageViewers.textContent = count === 1 ? '1 assistindo' : `${count} assistindo`;
     el.screenStageViewers.classList.remove('hidden');
@@ -5199,6 +5210,35 @@ function renderScreenStage() {
   el.screenStage.classList.add('hidden');
 }
 
+function startScreenAntiEchoDucking(audioCtx, gainNode) {
+  stopScreenAntiEchoDucking();
+  if (!audioCtx || !gainNode) return;
+  let holdUntil = 0;
+  state.screenAntiEchoTimer = setInterval(() => {
+    if (!state.screenSharing || !audioCtx || audioCtx.state === 'closed') {
+      stopScreenAntiEchoDucking();
+      return;
+    }
+    const rms = audio.getRemoteVoiceRms();
+    const now = performance.now();
+    if (rms > 0.008) {
+      holdUntil = now + 260;
+    }
+    const targetGain = now < holdUntil ? 0.015 : 1.0;
+    const tc = targetGain < 0.5 ? 0.012 : 0.14;
+    try {
+      gainNode.gain.setTargetAtTime(targetGain, audioCtx.currentTime, tc);
+    } catch {}
+  }, 25);
+}
+
+function stopScreenAntiEchoDucking() {
+  if (state.screenAntiEchoTimer) {
+    clearInterval(state.screenAntiEchoTimer);
+    state.screenAntiEchoTimer = null;
+  }
+}
+
 async function startNativeDesktopScreenShare() {
   if (!state.connected || !state.currentChannelId) {
     showToast('Entre em uma sala de voz primeiro.', true);
@@ -5212,6 +5252,7 @@ async function startNativeDesktopScreenShare() {
 
   const preset = getScreenPreset(state.screenResolution, state.screenFps);
   const wantAudio = Boolean(el.checkScreenAudio?.checked);
+  const wantExtraAntiEcho = Boolean(el.checkScreenAntiEcho?.checked);
   state.screenHasAudio = wantAudio;
 
   const { Channel, invoke } = window.__TAURI__.core;
@@ -5236,24 +5277,32 @@ async function startNativeDesktopScreenShare() {
     }
   } catch {}
 
-  // Áudio WASAPI Process Loopback (excluindo o Ricardinho Speak -> ZERO eco da call!)
+  // Áudio WASAPI Process Loopback (excluindo o PID exato do AudioService do WebView2 -> ZERO eco da call!)
   let screenAudioTrack = null;
   let screenAudioCtx = null;
   let workletNode = null;
+  let screenDuckGain = null;
   if (wantAudio) {
     try {
       screenAudioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 48000 });
       if (screenAudioCtx.state === 'suspended') {
         await screenAudioCtx.resume();
       }
-      await screenAudioCtx.audioWorklet.addModule('/js/screenAudioWorklet.js?v=30');
+      await screenAudioCtx.audioWorklet.addModule('/js/screenAudioWorklet.js?v=31');
       workletNode = new AudioWorkletNode(screenAudioCtx, 'screen-loopback-processor', {
         numberOfInputs: 0,
         numberOfOutputs: 1,
         outputChannelCount: [2]
       });
       const dest = screenAudioCtx.createMediaStreamDestination();
-      workletNode.connect(dest);
+      if (wantExtraAntiEcho) {
+        screenDuckGain = screenAudioCtx.createGain();
+        screenDuckGain.gain.value = 1.0;
+        workletNode.connect(screenDuckGain);
+        screenDuckGain.connect(dest);
+      } else {
+        workletNode.connect(dest);
+      }
       screenAudioTrack = dest.stream.getAudioTracks()[0] || null;
     } catch (err) {
       console.warn('Aviso ao iniciar AudioWorklet WASAPI:', err);
@@ -5262,6 +5311,7 @@ async function startNativeDesktopScreenShare() {
         screenAudioCtx = null;
       }
       workletNode = null;
+      screenDuckGain = null;
     }
   }
 
@@ -5313,8 +5363,9 @@ async function startNativeDesktopScreenShare() {
   state.nativeCaptureCanvas = canvas;
   state.nativeCaptureAudioCtx = screenAudioCtx;
 
+  let captureInfo = null;
   try {
-    await invoke('start_native_screen_capture', {
+    captureInfo = await invoke('start_native_screen_capture', {
       kind: source.kind,
       sourceId: source.id,
       width: preset.width,
@@ -5344,6 +5395,13 @@ async function startNativeDesktopScreenShare() {
   state.screenSharing = true;
   state.screenWatchers.clear();
   state.screenHasAudio = Boolean(screenAudioTrack);
+  state.screenAudioLabel = state.screenHasAudio
+    ? captureInfo?.audio_label || (source.kind === 'window' ? 'Áudio isolado do app' : 'Áudio do PC (call excluída)')
+    : 'Sem áudio';
+
+  if (wantExtraAntiEcho && screenAudioCtx && screenDuckGain) {
+    startScreenAntiEchoDucking(screenAudioCtx, screenDuckGain);
+  }
 
   closeModal('modal-screen-share');
   sendWs({
@@ -5356,9 +5414,7 @@ async function startNativeDesktopScreenShare() {
   syncVoiceButtons();
   renderScreenStage();
   showToast(
-    `Live nativa iniciada: ${source.title} (${preset.resolution} • ${preset.fps} FPS${
-      state.screenHasAudio ? ' • Sem eco da call' : ''
-    })!`
+    `Live iniciada: ${source.title} (${preset.resolution} • ${preset.fps} FPS • ${state.screenAudioLabel})!`
   );
 }
 
@@ -5413,11 +5469,38 @@ async function startBrowserScreenShare() {
 
   stopWatchingScreen({ notifyServer: true, silent: true });
 
+  // No seletor do navegador (getDisplayMedia), o áudio do sistema inclui a call:
+  // aplicamos proteção anti-eco automática para evitar que quem assiste se escute falando.
+  let finalStream = stream;
+  const rawAudioTrack = stream.getAudioTracks()[0] || null;
+  if (rawAudioTrack) {
+    try {
+      const bCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 48000 });
+      if (bCtx.state === 'suspended') await bCtx.resume();
+      const src = bCtx.createMediaStreamSource(new MediaStream([rawAudioTrack]));
+      const duckGain = bCtx.createGain();
+      duckGain.gain.value = 1.0;
+      const dest = bCtx.createMediaStreamDestination();
+      src.connect(duckGain);
+      duckGain.connect(dest);
+      const processedTrack = dest.stream.getAudioTracks()[0];
+      if (processedTrack) {
+        finalStream = new MediaStream([videoTrack, processedTrack]);
+        state.browserScreenAudioCtx = bCtx;
+        state.browserRawAudioTrack = rawAudioTrack;
+        startScreenAntiEchoDucking(bCtx, duckGain);
+      } else {
+        bCtx.close().catch(() => {});
+      }
+    } catch {}
+  }
+
   state.nativeCaptureActive = false;
-  state.screenStream = stream;
+  state.screenStream = finalStream;
   state.screenSharing = true;
   state.screenWatchers.clear();
-  state.screenHasAudio = stream.getAudioTracks().length > 0;
+  state.screenHasAudio = finalStream.getAudioTracks().length > 0;
+  state.screenAudioLabel = state.screenHasAudio ? 'Áudio navegador (anti-eco)' : 'Sem áudio';
 
   closeModal('modal-screen-share');
   sendWs({
@@ -5484,7 +5567,9 @@ function stopScreenShare({ notifyServer = true, silent = false } = {}) {
   const wasNative = state.nativeCaptureActive;
   state.screenSharing = false;
   state.nativeCaptureActive = false;
+  state.screenAudioLabel = '';
   state.screenWatchers.clear();
+  stopScreenAntiEchoDucking();
 
   if (wasNative && supportsNativeDesktopCapture()) {
     window.__TAURI__.core.invoke('stop_native_screen_capture').catch(() => {});
@@ -5492,6 +5577,16 @@ function stopScreenShare({ notifyServer = true, silent = false } = {}) {
   if (state.nativeCaptureAudioCtx) {
     state.nativeCaptureAudioCtx.close().catch(() => {});
     state.nativeCaptureAudioCtx = null;
+  }
+  if (state.browserScreenAudioCtx) {
+    state.browserScreenAudioCtx.close().catch(() => {});
+    state.browserScreenAudioCtx = null;
+  }
+  if (state.browserRawAudioTrack) {
+    try {
+      state.browserRawAudioTrack.stop();
+    } catch {}
+    state.browserRawAudioTrack = null;
   }
   state.nativeCaptureCanvas = null;
 

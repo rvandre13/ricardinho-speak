@@ -134,6 +134,12 @@ export class AudioEngine {
       this.masterOutputGain.gain.value = this.deafened || this.channelDeafened ? 0 : this.masterVolume;
       this.masterOutputGain.connect(this.ctx.destination);
 
+      this.remoteVoiceAnalyser = this.ctx.createAnalyser();
+      this.remoteVoiceAnalyser.fftSize = 256;
+      this.remoteVoiceAnalyser.smoothingTimeConstant = 0.2;
+      this.remoteVoiceData = new Float32Array(this.remoteVoiceAnalyser.fftSize);
+      this.masterOutputGain.connect(this.remoteVoiceAnalyser);
+
       // Keepalive inaudível (-120 dB) para impedir o navegador de suspender/congelar a aba em segundo plano
       this.keepaliveOsc = this.ctx.createOscillator();
       this.keepaliveOsc.frequency.value = 20;
@@ -298,6 +304,20 @@ export class AudioEngine {
 
   getOutboundStream() {
     return this.outboundDestination ? this.outboundDestination.stream : null;
+  }
+
+  // Mede em tempo real o nível RMS (0..1) das vozes remotas da call sendo reproduzidas agora
+  getRemoteVoiceRms() {
+    if (!this.remoteVoiceAnalyser || !this.remoteVoiceData || this.remotePeers.size === 0) {
+      return 0;
+    }
+    this.remoteVoiceAnalyser.getFloatTimeDomainData(this.remoteVoiceData);
+    let sumSq = 0;
+    for (let i = 0; i < this.remoteVoiceData.length; i++) {
+      const s = this.remoteVoiceData[i];
+      sumSq += s * s;
+    }
+    return Math.sqrt(sumSq / this.remoteVoiceData.length);
   }
 
   async initMicrophone() {
