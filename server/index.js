@@ -155,11 +155,16 @@ export function loadConfig(configPath = DEFAULT_CONFIG_PATH) {
         ? { username: process.env.ADMIN_USERNAME, password: process.env.ADMIN_PASSWORD }
         : fileConfig.bootstrapAdmin || null,
     maxUsersPerChannel: fileConfig.maxUsersPerChannel ?? 16,
-    // Cadastro exige e-mail + código de confirmação (desative com REQUIRE_EMAIL_VERIFICATION=false)
+    // E-mail é salvo no cadastro (para recuperação futura de senha), sem exigir código por padrão.
+    // Se um dia quiser ativar confirmação por código novamente, basta definir REQUIRE_EMAIL_VERIFICATION=true.
     requireEmailVerification:
       process.env.REQUIRE_EMAIL_VERIFICATION !== undefined
-        ? process.env.REQUIRE_EMAIL_VERIFICATION !== 'false'
-        : fileConfig.requireEmailVerification !== false,
+        ? process.env.REQUIRE_EMAIL_VERIFICATION === 'true'
+        : Boolean(fileConfig.requireEmailVerification),
+    requireEmailOnRegister:
+      process.env.REQUIRE_EMAIL_ON_REGISTER !== undefined
+        ? process.env.REQUIRE_EMAIL_ON_REGISTER !== 'false'
+        : fileConfig.requireEmailOnRegister !== false,
     // Política de senha forte (desative com STRONG_PASSWORDS=false)
     strongPasswords:
       process.env.STRONG_PASSWORDS !== undefined
@@ -251,7 +256,8 @@ export function createOpenSpeakServer(overrides = {}) {
         serverName: config.serverName,
         authRequired: true,
         requireInviteCode: Boolean(config.inviteCode),
-        emailVerification: config.requireEmailVerification !== false,
+        emailVerification: Boolean(config.requireEmailVerification),
+        requireEmail: config.requireEmailOnRegister !== false,
         strongPasswords: config.strongPasswords !== false,
         storageType: userStore.storageType,
         users: roomManager.users.size,
@@ -492,11 +498,11 @@ export function createOpenSpeakServer(overrides = {}) {
     }
 
     if (reqUrl.pathname === '/api/auth/register' && req.method === 'POST') {
-      if (config.requireEmailVerification !== false) {
+      if (config.requireEmailVerification) {
         sendHttpJson(res, 400, {
           ok: false,
           code: 'EMAIL_VERIFICATION_REQUIRED',
-          error: 'Atualize o Ricardinho Speak para a versão mais recente: agora é necessário confirmar o e-mail para criar conta.'
+          error: 'Atualize o Ricardinho Speak para a versão mais recente: é necessário confirmar o e-mail para criar conta.'
         });
         return;
       }
@@ -507,8 +513,10 @@ export function createOpenSpeakServer(overrides = {}) {
           nickname: body.nickname,
           email: body.email,
           password: body.password,
+          confirmPassword: body.confirmPassword,
           adminToken: body.adminToken,
-          inviteCode: body.inviteCode
+          inviteCode: body.inviteCode,
+          requireEmail: config.requireEmailOnRegister !== false
         });
         if (!result.ok) {
           sendHttpJson(res, 400, result);
@@ -521,11 +529,30 @@ export function createOpenSpeakServer(overrides = {}) {
       return;
     }
 
-    // Etapa 1 do cadastro: valida os dados e envia o código de 6 dígitos para o e-mail
+    // Compatibilidade: se um cliente antigo (v3.1.0/v3.1.1) chamar /register/start quando a
+    // confirmação por código está desativada, cria a conta direto com o e-mail salvo sem erro!
     if (reqUrl.pathname === '/api/auth/register/start' && req.method === 'POST') {
       const ip = extractClientIp(req);
       try {
         const body = await readJsonBody(req);
+        if (!config.requireEmailVerification) {
+          const result = await userStore.register({
+            username: body.username,
+            nickname: body.nickname,
+            email: body.email,
+            password: body.password,
+            confirmPassword: body.confirmPassword,
+            adminToken: body.adminToken,
+            inviteCode: body.inviteCode,
+            requireEmail: config.requireEmailOnRegister !== false
+          });
+          if (!result.ok) {
+            sendHttpJson(res, 400, result);
+            return;
+          }
+          sendHttpJson(res, 201, result);
+          return;
+        }
         if (!pendingRegistrations.hitIp(ip, 8)) {
           sendHttpJson(res, 429, {
             ok: false,
@@ -2932,7 +2959,7 @@ if (isMainModule) {
     .then(({ url, host, port, storageType, mailProvider }) => {
       console.log(`🎙️  Ricardinho Speak rodando em ${url} (bind ${host}:${port})`);
       console.log(`💾 Banco de contas: ${storageType === 'postgresql' ? 'PostgreSQL (DATABASE_URL)' : 'Arquivo local (data/users.json)'}`);
-      if (app.config.requireEmailVerification !== false) {
+      if (app.config.requireEmailVerification) {
         console.log(
           mailProvider
             ? `📧 Verificação de e-mail ativa via ${mailProvider.toUpperCase()}`

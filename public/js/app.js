@@ -673,7 +673,7 @@ const state = {
   nickname: '',
   userTag: '',
   userEmail: '',
-  serverAuthCaps: { emailVerification: true, strongPasswords: true },
+  serverAuthCaps: { emailVerification: false, requireEmail: true, strongPasswords: true },
   pendingRegistration: null,
   resendTimer: null,
   resendCooldownSec: 0,
@@ -1172,7 +1172,7 @@ function populateProfileModal() {
   }
   if (el.profileEmailInfo) {
     if (state.userEmail) {
-      el.profileEmailInfo.textContent = `E-mail: ${state.userEmail} ✓`;
+      el.profileEmailInfo.textContent = `E-mail: ${state.userEmail}`;
       el.profileEmailInfo.classList.remove('hidden');
     } else {
       el.profileEmailInfo.classList.add('hidden');
@@ -1391,7 +1391,8 @@ function refreshSavedSessionBanner() {
         el.inviteCodeField.classList.toggle('hidden', !data.requireInviteCode);
       }
       state.serverAuthCaps = {
-        emailVerification: data.emailVerification !== false,
+        emailVerification: Boolean(data.emailVerification),
+        requireEmail: data.requireEmail !== false,
         strongPasswords: data.strongPasswords !== false
       };
       if (state.authMode === 'register') {
@@ -5808,7 +5809,7 @@ function syncAuthModeUi() {
     el.inputRegisterNickname.required = isRegister;
   }
   if (el.inputRegisterEmail) {
-    el.inputRegisterEmail.required = isRegister && state.serverAuthCaps.emailVerification;
+    el.inputRegisterEmail.required = isRegister && (state.serverAuthCaps.requireEmail || state.serverAuthCaps.emailVerification);
   }
   if (el.inputPasswordConfirm) {
     el.inputPasswordConfirm.required = isRegister;
@@ -6067,8 +6068,8 @@ el.formConnect.addEventListener('submit', async (e) => {
       el.inputRegisterNickname?.focus();
       return;
     }
-    if (state.serverAuthCaps.emailVerification && !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) {
-      el.authError.textContent = 'Informe um e-mail válido para receber o código de confirmação.';
+    if ((state.serverAuthCaps.requireEmail || state.serverAuthCaps.emailVerification) && !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) {
+      el.authError.textContent = 'Informe um e-mail válido para vincular à sua conta.';
       el.authError.classList.remove('hidden');
       el.inputRegisterEmail?.focus();
       return;
@@ -6143,6 +6144,9 @@ el.formConnect.addEventListener('submit', async (e) => {
     if (el.inputPasswordConfirm) el.inputPasswordConfirm.value = '';
     el.inputRegisterAdminToken.value = '';
     state.userTag = data.user.tag || '';
+    if (isRegister && data.user.tag) {
+      showToast(`Conta criada! Seu perfil é ${data.user.nickname}#${data.user.tag}`);
+    }
     await enterWithSession(origin, data.token, data.user.username, data.user.role, data.user.nickname);
   } catch {
     el.authError.textContent = 'Não foi possível conectar ao servidor informado.';

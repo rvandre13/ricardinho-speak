@@ -11,6 +11,7 @@ import { createOpenSpeakServer as createRealOpenSpeakServer } from '../server/in
 function createOpenSpeakServer(overrides = {}) {
   return createRealOpenSpeakServer({
     requireEmailVerification: false,
+    requireEmailOnRegister: false,
     strongPasswords: false,
     ...overrides
   });
@@ -1246,8 +1247,8 @@ test('Ricardinho Speak v2.9: edição completa dos dados do servidor (nome, íco
   assert.equal(fullErr.code, 'CHANNEL_FULL');
 });
 
-test('Ricardinho Speak v3.1: confirmação de e-mail por código, senha forte, login vs apelido#0000 e contas antigas preservadas', async (t) => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ricardinho-v31-'));
+test('Ricardinho Speak v3.1.2: cadastro direto com e-mail salvo (sem código), senha forte, login vs apelido#0000 e contas antigas preservadas', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ricardinho-v312-'));
   const usersFile = path.join(tmpDir, 'users.json');
 
   // 1. Cria uma conta legada (sem e-mail, senha curta "1234", sem código #0000) usando o modo antigo
@@ -1262,29 +1263,17 @@ test('Ricardinho Speak v3.1: confirmação de e-mail por código, senha forte, l
     const legReg = await registerUser(url, { username: 'ContaAntiga', password: '1234' });
     assert.equal(legReg.ok, true);
     await legacyApp.close();
-    // Remove discriminator do JSON para simular um banco de dados anterior à v3.1
     const raw = JSON.parse(fs.readFileSync(usersFile, 'utf-8'));
     delete raw.users[0].discriminator;
     fs.writeFileSync(usersFile, JSON.stringify(raw, null, 2), 'utf-8');
   }
 
-  // 2. Inicia o servidor REAL de produção (requireEmailVerification: true, strongPasswords: true)
-  const sentEmails = [];
-  const mockMailer = {
-    configured: true,
-    provider: 'mock',
-    async send(msg) {
-      sentEmails.push(msg);
-      return true;
-    }
-  };
-
+  // 2. Inicia o servidor REAL de produção (emailVerification: false, requireEmailOnRegister: true, strongPasswords: true)
   const app = createRealOpenSpeakServer({
     port: 0,
     host: '127.0.0.1',
     adminToken: 'v31-admin',
-    usersFilePath: usersFile,
-    mailer: mockMailer
+    usersFilePath: usersFile
   });
   const { port, url } = await app.start();
   const wsUrl = `ws://127.0.0.1:${port}/ws`;
@@ -1293,9 +1282,10 @@ test('Ricardinho Speak v3.1: confirmação de e-mail por código, senha forte, l
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  // 3. /api/health anuncia verificação de e-mail e senha forte ativas
+  // 3. /api/health informa cadastro direto com e-mail salvo (sem obrigatoriedade de confirmação) e senha forte
   const health = await (await fetch(`${url}/api/health`)).json();
-  assert.equal(health.emailVerification, true);
+  assert.equal(health.emailVerification, false);
+  assert.equal(health.requireEmail, true);
   assert.equal(health.strongPasswords, true);
 
   // 4. Conta antiga continua fazendo login normalmente com "1234" e ganhou código #0000 automático
@@ -1303,11 +1293,6 @@ test('Ricardinho Speak v3.1: confirmação de e-mail por código, senha forte, l
   assert.equal(oldLogin.ok, true);
   assert.equal(oldLogin.user.username, 'ContaAntiga');
   assert.match(oldLogin.user.tag, /^\d{4}$/);
-
-  // 5. Cadastro direto /api/auth/register é bloqueado quando verificação de e-mail está ativa
-  const directReg = await registerUser(url, { username: 'Direto', password: 'SenhaForte!99' });
-  assert.equal(directReg.ok, false);
-  assert.equal(directReg.code, 'EMAIL_VERIFICATION_REQUIRED');
 
   const postJson = async (endpoint, body) => {
     const res = await fetch(`${url}${endpoint}`, {
@@ -1318,8 +1303,8 @@ test('Ricardinho Speak v3.1: confirmação de e-mail por código, senha forte, l
     return { status: res.status, ...(await res.json()) };
   };
 
-  // 6. Validações de senha fraca, confirmação divergente e e-mail inválido
-  const weakRes = await postJson('/api/auth/register/start', {
+  // 5. Validações de senha fraca, confirmação divergente e e-mail obrigatório/válido
+  const weakRes = await postJson('/api/auth/register', {
     username: 'ricardo.login',
     nickname: 'Ricardinho',
     email: 'ricardo@exemplo.com',
@@ -1329,7 +1314,7 @@ test('Ricardinho Speak v3.1: confirmação de e-mail por código, senha forte, l
   assert.equal(weakRes.ok, false);
   assert.equal(weakRes.code, 'WEAK_PASSWORD');
 
-  const mismatchRes = await postJson('/api/auth/register/start', {
+  const mismatchRes = await postJson('/api/auth/register', {
     username: 'ricardo.login',
     nickname: 'Ricardinho',
     email: 'ricardo@exemplo.com',
@@ -1339,7 +1324,7 @@ test('Ricardinho Speak v3.1: confirmação de e-mail por código, senha forte, l
   assert.equal(mismatchRes.ok, false);
   assert.equal(mismatchRes.code, 'PASSWORD_MISMATCH');
 
-  const badEmailRes = await postJson('/api/auth/register/start', {
+  const badEmailRes = await postJson('/api/auth/register', {
     username: 'ricardo.login',
     nickname: 'Ricardinho',
     email: 'invalido',
@@ -1349,46 +1334,48 @@ test('Ricardinho Speak v3.1: confirmação de e-mail por código, senha forte, l
   assert.equal(badEmailRes.ok, false);
   assert.equal(badEmailRes.code, 'INVALID_EMAIL');
 
-  // 7. Etapa 1 válida envia código de 6 dígitos para o e-mail
-  const startRes = await postJson('/api/auth/register/start', {
+  // 6. Cadastro direto cria a conta na hora com e-mail salvo (sem código), apelido separado e #0000
+  const created = await postJson('/api/auth/register', {
     username: 'ricardo.login',
     nickname: 'Ricardinho',
     email: 'ricardo@exemplo.com',
     password: 'SenhaForte!99',
     confirmPassword: 'SenhaForte!99'
   });
-  assert.equal(startRes.ok, true);
-  assert.equal(startRes.pending, true);
-  assert.equal(sentEmails.length, 1);
-  assert.equal(sentEmails[0].to, 'ricardo@exemplo.com');
-  const codeMatch = sentEmails[0].text.match(/\b(\d{6})\b/);
-  assert.ok(codeMatch, 'E-mail deve conter o código de 6 dígitos');
-  const verificationCode = codeMatch[1];
+  assert.equal(created.status, 201);
+  assert.equal(created.ok, true);
+  assert.equal(created.user.username, 'ricardo.login');
+  assert.equal(created.user.nickname, 'Ricardinho');
+  assert.match(created.user.tag, /^\d{4}$/);
 
-  // 8. Código errado é rejeitado; código correto cria a conta com apelido separado do login + #0000
-  const wrongCode = await postJson('/api/auth/register/verify', {
+  // 7. E-mail duplicado é bloqueado e /register/start (clientes v3.1.0/v3.1.1 antigos) também cria direto
+  const dupEmail = await postJson('/api/auth/register', {
+    username: 'outro.user',
+    nickname: 'Outro',
     email: 'ricardo@exemplo.com',
-    code: verificationCode === '000000' ? '111111' : '000000'
+    password: 'SenhaForte!99',
+    confirmPassword: 'SenhaForte!99'
   });
-  assert.equal(wrongCode.ok, false);
-  assert.equal(wrongCode.code, 'INVALID_CODE');
+  assert.equal(dupEmail.ok, false);
+  assert.equal(dupEmail.code, 'EMAIL_TAKEN');
 
-  const verified = await postJson('/api/auth/register/verify', {
-    email: 'ricardo@exemplo.com',
-    code: verificationCode
+  const compatStart = await postJson('/api/auth/register/start', {
+    username: 'compat.user',
+    nickname: 'Compat',
+    email: 'compat@exemplo.com',
+    password: 'SenhaForte!99',
+    confirmPassword: 'SenhaForte!99'
   });
-  assert.equal(verified.status, 201);
-  assert.equal(verified.ok, true);
-  assert.equal(verified.user.username, 'ricardo.login');
-  assert.equal(verified.user.nickname, 'Ricardinho');
-  assert.match(verified.user.tag, /^\d{4}$/);
+  assert.equal(compatStart.status, 201);
+  assert.equal(compatStart.ok, true);
+  assert.equal(compatStart.user.username, 'compat.user');
 
-  // 9. Login funciona tanto pelo nome de usuário quanto pelo e-mail
+  // 8. Login funciona tanto pelo nome de usuário quanto pelo e-mail salvo
   const loginByEmail = await loginUser(url, { username: 'ricardo@exemplo.com', password: 'SenhaForte!99' });
   assert.equal(loginByEmail.ok, true);
   assert.equal(loginByEmail.user.username, 'ricardo.login');
 
-  // 10. WebSocket entrega nickname resumido, tag #0000 e memberSince para a minivisualização de perfil
+  // 9. WebSocket entrega nickname resumido, tag #0000, e-mail salvo e memberSince para a minivisualização
   const c1 = await createClient(wsUrl);
   const c2 = await createClient(wsUrl);
   t.after(async () => {
@@ -1396,11 +1383,11 @@ test('Ricardinho Speak v3.1: confirmação de e-mail por código, senha forte, l
     await c2.close();
   });
 
-  c1.send({ type: 'hello', token: verified.token });
+  c1.send({ type: 'hello', token: created.token });
   const w1 = await c1.waitFor((m) => m.type === 'welcome');
   assert.equal(w1.username, 'ricardo.login');
   assert.equal(w1.nickname, 'Ricardinho');
-  assert.equal(w1.tag, verified.user.tag);
+  assert.equal(w1.tag, created.user.tag);
   assert.equal(w1.email, 'ricardo@exemplo.com');
 
   c1.send({ type: 'create-server', name: 'Grupo Perfil' });
@@ -1415,6 +1402,6 @@ test('Ricardinho Speak v3.1: confirmação de e-mail por código, senha forte, l
   const roomInState = w2.state.channels.find((c) => c.id === lobby.id);
   const ricardoInRoom = roomInState.users.find((u) => u.nickname === 'Ricardinho');
   assert.ok(ricardoInRoom, 'Usuário deve aparecer na sala pelo apelido resumido');
-  assert.equal(ricardoInRoom.tag, verified.user.tag);
+  assert.equal(ricardoInRoom.tag, created.user.tag);
   assert.ok(typeof ricardoInRoom.memberSince === 'number' && ricardoInRoom.memberSince > 0);
 });

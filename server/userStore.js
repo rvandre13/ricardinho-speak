@@ -1324,8 +1324,26 @@ export class UserStore {
     };
   }
 
-  async register({ username, nickname = '', email = '', password, adminToken = '', inviteCode = '' }) {
-    const prep = this.prepareRegistration({ username, nickname, email, password, adminToken, inviteCode });
+  async register({
+    username,
+    nickname = '',
+    email = '',
+    password,
+    confirmPassword,
+    adminToken = '',
+    inviteCode = '',
+    requireEmail = false
+  }) {
+    const prep = this.prepareRegistration({
+      username,
+      nickname,
+      email,
+      password,
+      confirmPassword,
+      adminToken,
+      inviteCode,
+      requireEmail
+    });
     if (!prep.ok) return prep;
     return this.createAccountFromRegistration(prep, { emailVerified: false });
   }

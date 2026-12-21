@@ -1591,6 +1591,7 @@ button {
 }
 
 input[type="text"],
+input[type="email"],
 input[type="password"],
 select {
   background: var(--bg-root);
@@ -1604,6 +1605,7 @@ select {
 }
 
 input[type="text"]:focus,
+input[type="email"]:focus,
 input[type="password"]:focus,
 select:focus {
   border-color: var(--accent);
