@@ -762,6 +762,7 @@ test('Open Speak v2.0: servidores individuais estilo Discord, convites, isolamen
   const deadJoinErr = await maria.waitFor((m) => m.type === 'error' && m.code === 'INVALID_INVITE');
   assert.equal(deadJoinErr.code, 'INVALID_INVITE');
 
+  await maria.close();
   const lateVisitor = await createClient(wsUrl);
   t.after(async () => lateVisitor.close());
   lateVisitor.send({ type: 'hello', token: mariaReg.token, inviteCode });
@@ -1081,6 +1082,7 @@ test('Open Speak v2.7: alterar nick em tempo real com persistência mantendo log
   assert.equal(loginData.user.nickname, '[CLÃ] Ricardin');
 
   // 5. Reconectar no WS carrega o nick salvo automaticamente
+  await u1.close();
   const u1Re = await createClient(wsUrl);
   t.after(async () => u1Re.close());
   u1Re.send({ type: 'hello', token: loginData.token });
@@ -1404,4 +1406,175 @@ test('Ricardinho Speak v3.1.2: cadastro direto com e-mail salvo (sem código), s
   assert.ok(ricardoInRoom, 'Usuário deve aparecer na sala pelo apelido resumido');
   assert.equal(ricardoInRoom.tag, created.user.tag);
   assert.ok(typeof ricardoInRoom.memberSince === 'number' && ricardoInRoom.memberSince > 0);
+});
+
+test('Ricardinho Speak v3.2: bloqueio absoluto de sessão duplicada (App/Navegador/2 Navegadores/2 PCs) e transferência limpa', async (t) => {
+  const app = createOpenSpeakServer({
+    port: 0,
+    host: '127.0.0.1',
+    adminToken: 'single-session-admin',
+    usersFilePath: null
+  });
+  const { port, url } = await app.start();
+  const wsUrl = `ws://127.0.0.1:${port}/ws`;
+
+  t.after(async () => {
+    await app.close();
+  });
+
+  const userReg = await registerUser(url, { username: 'UnicoUser', password: '1234' });
+  const amigoReg = await registerUser(url, { username: 'AmigoObservador', password: '1234' });
+
+  // 1. Usuário entra pelo Aplicativo Desktop e entra em uma sala de voz
+  const desktop1 = await createClient(wsUrl);
+  const amigo = await createClient(wsUrl);
+  t.after(async () => {
+    await desktop1.close();
+    await amigo.close();
+  });
+
+  desktop1.send({
+    type: 'hello',
+    token: userReg.token,
+    clientType: 'desktop',
+    clientInstanceId: 'desk-inst-1',
+    inviteCode: 'principal'
+  });
+  const deskWelcome = await desktop1.waitFor((m) => m.type === 'welcome');
+  desktop1.send({ type: 'join-channel', channelId: 'lobby' });
+  await desktop1.waitFor((m) => m.type === 'channel-joined' && m.channelId === 'lobby');
+
+  amigo.send({ type: 'hello', token: amigoReg.token, clientType: 'web', clientInstanceId: 'amigo-1', inviteCode: 'principal' });
+  await amigo.waitFor((m) => m.type === 'welcome');
+  amigo.send({ type: 'join-channel', channelId: 'lobby' });
+  await amigo.waitFor((m) => m.type === 'channel-joined' && m.channelId === 'lobby');
+
+  // 2. Mesma conta tenta entrar pelo Navegador -> DEVE ser bloqueada com session-conflict
+  const browser1 = await createClient(wsUrl);
+  t.after(async () => browser1.close());
+  browser1.send({
+    type: 'hello',
+    token: userReg.token,
+    clientType: 'web',
+    clientInstanceId: 'web-inst-1'
+  });
+  const conflictDeskWeb = await browser1.waitFor((m) => m.type === 'session-conflict');
+  assert.equal(conflictDeskWeb.code, 'ACCOUNT_ALREADY_CONNECTED');
+  assert.equal(conflictDeskWeb.existingClientType, 'desktop');
+  assert.equal(conflictDeskWeb.currentClientType, 'web');
+  assert.equal(conflictDeskWeb.inVoiceChannel, true);
+
+  // Enquanto bloqueado, o navegador NÃO pode entrar em sala nem mandar chat
+  browser1.send({ type: 'join-channel', channelId: 'lobby' });
+  const blockedErr = await browser1.waitFor((m) => m.type === 'error' && m.code === 'NOT_AUTHENTICATED');
+  assert.equal(blockedErr.code, 'NOT_AUTHENTICATED');
+
+  // Apenas 1 cópia do UnicoUser existe no servidor/call
+  assert.equal(app.roomManager.findUsersByUsername('UnicoUser').length, 1);
+
+  // 3. Usuário escolhe "Continuar no Navegador e fechar o Aplicativo" (forceTakeover: true)
+  const deskClosePromise = new Promise((resolve) => {
+    desktop1.ws.once('close', (code) => resolve(code));
+  });
+  browser1.send({
+    type: 'hello',
+    token: userReg.token,
+    clientType: 'web',
+    clientInstanceId: 'web-inst-1',
+    forceTakeover: true
+  });
+
+  const replacedOnDesk = await desktop1.waitFor((m) => m.type === 'session-replaced');
+  assert.equal(replacedOnDesk.replacedBy, 'web');
+  assert.equal(replacedOnDesk.closeDesktopApp, true);
+  assert.equal(await deskClosePromise, 4009);
+
+  // Amigo vê peer-left da sessão antiga imediatamente
+  const amigoSawLeft = await amigo.waitFor((m) => m.type === 'peer-left' && m.userId === deskWelcome.userId);
+  assert.equal(amigoSawLeft.userId, deskWelcome.userId);
+
+  const webWelcome = await browser1.waitFor((m) => m.type === 'welcome');
+  assert.equal(webWelcome.username, 'UnicoUser');
+  assert.equal(app.roomManager.findUsersByUsername('UnicoUser').length, 1);
+
+  // 4. Segundo navegador (ou outra aba / outro PC) tenta entrar com a mesma conta -> bloqueado!
+  const browser2 = await createClient(wsUrl);
+  t.after(async () => browser2.close());
+  browser2.send({
+    type: 'hello',
+    token: userReg.token,
+    clientType: 'web',
+    clientInstanceId: 'web-inst-2'
+  });
+  const conflictWebWeb = await browser2.waitFor((m) => m.type === 'session-conflict');
+  assert.equal(conflictWebWeb.existingClientType, 'web');
+  assert.equal(conflictWebWeb.currentClientType, 'web');
+  assert.equal(app.roomManager.findUsersByUsername('UnicoUser').length, 1);
+
+  // 5. Aplicativo Desktop tenta entrar enquanto Navegador está ativo -> bloqueado e depois toma posse
+  const desktop2 = await createClient(wsUrl);
+  t.after(async () => desktop2.close());
+  desktop2.send({
+    type: 'hello',
+    token: userReg.token,
+    clientType: 'desktop',
+    clientInstanceId: 'desk-inst-2'
+  });
+  const conflictWebDesk = await desktop2.waitFor((m) => m.type === 'session-conflict');
+  assert.equal(conflictWebDesk.existingClientType, 'web');
+  assert.equal(conflictWebDesk.currentClientType, 'desktop');
+
+  const webClosePromise = new Promise((resolve) => {
+    browser1.ws.once('close', (code) => resolve(code));
+  });
+  desktop2.send({
+    type: 'hello',
+    token: userReg.token,
+    clientType: 'desktop',
+    clientInstanceId: 'desk-inst-2',
+    forceTakeover: true
+  });
+  const replacedOnWeb = await browser1.waitFor((m) => m.type === 'session-replaced');
+  assert.equal(replacedOnWeb.replacedBy, 'desktop');
+  assert.equal(replacedOnWeb.closeDesktopApp, false);
+  assert.equal(await webClosePromise, 4009);
+  await desktop2.waitFor((m) => m.type === 'welcome');
+
+  // 6. Segundo PC com Aplicativo Desktop -> bloqueado; takeover desconecta o 1º PC sem fechar abruptamente
+  const desktopPc2 = await createClient(wsUrl);
+  t.after(async () => desktopPc2.close());
+  desktopPc2.send({
+    type: 'hello',
+    token: userReg.token,
+    clientType: 'desktop',
+    clientInstanceId: 'desk-inst-pc2'
+  });
+  const conflictDeskDesk = await desktopPc2.waitFor((m) => m.type === 'session-conflict');
+  assert.equal(conflictDeskDesk.existingClientType, 'desktop');
+  assert.equal(conflictDeskDesk.currentClientType, 'desktop');
+
+  desktopPc2.send({
+    type: 'hello',
+    token: userReg.token,
+    clientType: 'desktop',
+    clientInstanceId: 'desk-inst-pc2',
+    forceTakeover: true
+  });
+  const replacedOnDesk2 = await desktop2.waitFor((m) => m.type === 'session-replaced');
+  assert.equal(replacedOnDesk2.replacedBy, 'desktop');
+  assert.equal(replacedOnDesk2.closeDesktopApp, false);
+  await desktopPc2.waitFor((m) => m.type === 'welcome');
+
+  // 7. Mesma instância (mesmo clientInstanceId) reconectando após queda de rede entra direto sem conflito falso
+  const desktopPc2Reconnect = await createClient(wsUrl);
+  t.after(async () => desktopPc2Reconnect.close());
+  desktopPc2Reconnect.send({
+    type: 'hello',
+    token: userReg.token,
+    clientType: 'desktop',
+    clientInstanceId: 'desk-inst-pc2'
+  });
+  const reWelcome = await desktopPc2Reconnect.waitFor((m) => m.type === 'welcome');
+  assert.equal(reWelcome.username, 'UnicoUser');
+  assert.equal(app.roomManager.findUsersByUsername('UnicoUser').length, 1);
 });

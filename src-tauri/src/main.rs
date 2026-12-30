@@ -963,6 +963,11 @@ fn graceful_exit(app: &AppHandle) {
     });
 }
 
+#[tauri::command]
+fn exit_app(app: AppHandle) {
+    graceful_exit(&app);
+}
+
 fn main() {
     let initial_args: Vec<String> = std::env::args().collect();
     let initial_deep_link = extract_deep_link(&initial_args);
@@ -994,6 +999,7 @@ fn main() {
             get_system_telemetry,
             check_for_updates,
             is_store_package,
+            exit_app,
             take_pending_deep_link,
             list_capture_sources,
             start_native_screen_capture,

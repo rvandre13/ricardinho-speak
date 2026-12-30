@@ -248,6 +248,13 @@ html, body {
   align-items: center;
 }
 
+.conflict-actions-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 4px;
+}
+
 .admin-reset-row {
   display: flex;
   align-items: center;

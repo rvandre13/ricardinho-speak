@@ -1,0 +1,29 @@
+name: Keep Render Server Alive
+
+on:
+  schedule:
+    # Render Free entra em standby após 15 min sem requisições;
+    # pingar a cada 8 min garante margem mesmo com variação do cron do GitHub Actions.
+    - cron: '*/8 * * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: keep-render-alive
+  cancel-in-progress: true
+
+jobs:
+  ping-render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Ping Ricardinho Speak Health Endpoint
+        run: |
+          echo "Pingando https://ricardinho-speak.onrender.com/api/health em $(date -u '+%Y-%m-%d %H:%M:%S UTC')..."
+          HTTP_CODE=$(curl -sS -o /tmp/health.json -w "%{http_code}" --max-time 45 --retry 2 --retry-delay 5 https://ricardinho-speak.onrender.com/api/health)
+          echo "HTTP $HTTP_CODE"
+          cat /tmp/health.json || true
+          echo ""
+          if [ "$HTTP_CODE" -lt 200 ] || [ "$HTTP_CODE" -ge 400 ]; then
+            echo "Servidor respondeu com status inesperado: $HTTP_CODE"
+            exit 1
+          fi

@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Ricardinho Speak — Voz Superleve para Jogos</title>
   <link rel="icon" type="image/png" href="/assets/favicon.png?v=29" />
-  <link rel="stylesheet" href="/styles.css?v=32" />
+  <link rel="stylesheet" href="/styles.css?v=33" />
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -254,7 +254,7 @@
         <span id="telemetry-cpu" class="telemetry-item" title="Uso de CPU do sistema">CPU: --%</span>
         <span id="telemetry-ram" class="telemetry-item" title="Uso de Memória RAM">RAM: --</span>
       </div>
-      <span class="telemetry-brand">Ricardinho Speak v3.1.5</span>
+      <span class="telemetry-brand">Ricardinho Speak v3.2.0</span>
     </footer>
   </div>
 
@@ -365,7 +365,7 @@
           <button type="button" id="btn-toggle-server-url" class="btn-ghost btn-sm">Avançado</button>
         </div>
 
-        <div id="server-url-group" class="field">
+        <div id="server-url-group" class="field hidden">
           <div class="row-between">
             <label for="input-server-url">Endereço do Servidor</label>
             <button type="button" id="btn-save-bookmark" class="btn-ghost btn-sm" title="Salvar servidor nos favoritos">★ Salvar</button>
@@ -626,6 +626,48 @@
         <p class="hint-text">Peça um novo link de convite atualizado ao administrador do servidor.</p>
         <div class="modal-actions">
           <button type="button" class="btn-primary" data-close-modal="modal-invite-expired">Entendi</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Conflito de Sessão (Conta já aberta em outro local) -->
+  <div id="modal-session-conflict" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>Conta já conectada em outro local</h3>
+      </div>
+      <div class="form-stack">
+        <p id="session-conflict-message" class="muted-text" style="font-size: 13.5px; line-height: 1.55;">
+          Sua conta já está conectada em outro navegador ou aplicativo. Não é permitido ficar logado em dois lugares ao mesmo tempo.
+        </p>
+        <div id="session-conflict-voice-note" class="panel-box hidden" style="border-color: rgba(245, 158, 11, 0.45); background: rgba(245, 158, 11, 0.08);">
+          <span style="font-size: 12.5px; color: #fcd34d;">🎙️ O outro acesso está em uma chamada de voz neste momento.</span>
+        </div>
+        <p class="hint-text">Escolha qual acesso deseja manter ativo:</p>
+        <div class="conflict-actions-stack">
+          <button type="button" id="btn-conflict-use-here" class="btn-primary btn-full">Continuar aqui e desconectar o outro acesso</button>
+          <button type="button" id="btn-conflict-keep-other" class="btn-secondary btn-full">Manter o outro acesso e fechar aqui</button>
+          <button type="button" id="btn-conflict-switch-account" class="btn-ghost btn-sm" style="align-self: center; margin-top: 2px;">Entrar com outra conta</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Sessão Encerrada / Transferida -->
+  <div id="modal-session-closed" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="session-closed-title">Sessão encerrada</h3>
+      </div>
+      <div class="form-stack">
+        <p id="session-closed-message" class="muted-text" style="font-size: 13.5px; line-height: 1.55;">
+          Esta sessão foi encerrada porque só é permitido 1 acesso por conta ao mesmo tempo.
+        </p>
+        <p id="session-closed-hint" class="hint-text">Você pode fechar esta janela com segurança.</p>
+        <div class="modal-actions" style="justify-content: space-between;">
+          <button type="button" id="btn-session-closed-login" class="btn-secondary">Voltar para Login</button>
+          <button type="button" id="btn-session-closed-exit" class="btn-primary">Fechar</button>
         </div>
       </div>
     </div>
@@ -979,7 +1021,7 @@
           </div>
           <div class="row-between">
             <span class="muted-text">Versão</span>
-            <span class="mono-badge">v3.1.5</span>
+            <span class="mono-badge">v3.2.0</span>
           </div>
         </div>
 
@@ -1072,7 +1114,13 @@
             <strong style="font-size: 12.5px;">Criar nova conta direto no banco de dados (Dono do App)</strong>
             <div class="admin-create-grid">
               <input id="admin-new-username" type="text" minlength="3" maxlength="24" placeholder="Usuário" required />
-              <input id="admin-new-password" type="password" minlength="8" maxlength="64" placeholder="Senha forte (8+)" required />
+              <div class="password-input-wrap">
+                <input id="admin-new-password" type="password" minlength="8" maxlength="64" placeholder="Senha forte (8+)" required />
+                <button type="button" class="btn-pass-eye" data-toggle-password="admin-new-password" aria-label="Mostrar ou ocultar senha" title="Mostrar / ocultar senha">
+                  <svg class="eye-open" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+                  <svg class="eye-closed hidden" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>
+                </button>
+              </div>
               <select id="admin-new-role">
                 <option value="user">Usuário</option>
                 <option value="mod">Moderador</option>
@@ -1320,6 +1368,6 @@
   <!-- Toast de Notificação -->
   <div id="toast" class="toast hidden" role="status"></div>
 
-  <script type="module" src="/js/app.js?v=34"></script>
+  <script type="module" src="/js/app.js?v=35"></script>
 </body>
 </html>

@@ -274,7 +274,9 @@ export class RoomManager {
       tag = '',
       memberSince = null,
       channelId = null,
-      password = ''
+      password = '',
+      clientType = 'web',
+      clientInstanceId = ''
     } = {}
   ) {
     const sid = serverId ? String(serverId) : null;
@@ -294,6 +296,8 @@ export class RoomManager {
     }
 
     const validRole = typeof role === 'string' && role.trim() ? role.trim() : 'user';
+    const validClientType = clientType === 'desktop' ? 'desktop' : 'web';
+    const cleanInstanceId = typeof clientInstanceId === 'string' ? clientInstanceId.trim().slice(0, 64) : '';
     const user = {
       id,
       username: username || nickname,
@@ -301,6 +305,8 @@ export class RoomManager {
       tag: /^\d{4}$/.test(String(tag || '')) ? String(tag) : '',
       memberSince: Number(memberSince) || Date.now(),
       ip,
+      clientType: validClientType,
+      clientInstanceId: cleanInstanceId,
       serverId: sid, // servidor sendo visualizado atualmente
       voiceServerId: targetChannelId ? sid : null, // servidor onde está conectado em voz (ou null)
       role: validRole,
@@ -464,6 +470,18 @@ export class RoomManager {
 
   getUserIp(userId) {
     return this.users.get(userId)?.ip || null;
+  }
+
+  getUserConnectionMeta(userId) {
+    const u = this.users.get(userId);
+    if (!u) return null;
+    return {
+      ip: u.ip || null,
+      clientType: u.clientType === 'desktop' ? 'desktop' : 'web',
+      clientInstanceId: u.clientInstanceId || '',
+      channelId: u.channelId || null,
+      serverId: u.serverId || null
+    };
   }
 
   removeUser(userId) {
@@ -1205,6 +1223,7 @@ export class RoomManager {
       serverMuted: user.serverMuted,
       deafened: user.deafened,
       speaking: user.speaking,
+      clientType: user.clientType === 'desktop' ? 'desktop' : 'web',
       screenShare: user.screenShare ? { ...user.screenShare } : null
     };
   }

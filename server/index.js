@@ -817,6 +817,145 @@ export function createOpenSpeakServer(overrides = {}) {
     broadcastServer(sid, { type: 'state', state: roomManager.getPublicState(sid) });
   }
 
+  function evictUserSession(
+    targetUserId,
+    { replacePayload = null, closeCode = 4009, closeReason = 'Session replaced' } = {}
+  ) {
+    const oldWs = socketsByUserId.get(targetUserId) || null;
+    socketsByUserId.delete(targetUserId);
+    const removed = roomManager.removeUser(targetUserId);
+    if (removed) {
+      if (removed.previousChannelId) {
+        if (removed.hadScreenShare) {
+          broadcastChannel(removed.previousChannelId, {
+            type: 'screen-share-stopped',
+            userId: targetUserId,
+            channelId: removed.previousChannelId
+          });
+        }
+        broadcastChannel(removed.previousChannelId, {
+          type: 'peer-left',
+          channelId: removed.previousChannelId,
+          userId: targetUserId,
+          nickname: removed.user.nickname
+        });
+      }
+      broadcastState(removed.serverId);
+      if (removed.voiceServerId && removed.voiceServerId !== removed.serverId) {
+        broadcastState(removed.voiceServerId);
+      }
+    }
+    if (oldWs) {
+      if (replacePayload && oldWs.readyState === WebSocket.OPEN) {
+        sendJson(oldWs, replacePayload);
+      }
+      if (oldWs.readyState === WebSocket.OPEN || oldWs.readyState === WebSocket.CONNECTING) {
+        try {
+          oldWs.close(closeCode, closeReason);
+        } catch {}
+      }
+    }
+    return removed;
+  }
+
+  function resolveSessionConflicts(
+    username,
+    { currentClientType, currentClientInstanceId, clientIp, forceTakeover = false }
+  ) {
+    const existingUsers = roomManager.findUsersByUsername(username);
+    if (!existingUsers.length) return { conflict: null };
+
+    const liveConflicts = [];
+    for (const existing of existingUsers) {
+      const sock = socketsByUserId.get(existing.id);
+      const meta = roomManager.getUserConnectionMeta(existing.id);
+      const isOpen = Boolean(sock && sock.readyState === WebSocket.OPEN);
+
+      // Limpa sessões antigas cujo socket já caiu sem gerar bloqueio falso
+      if (!isOpen) {
+        evictUserSession(existing.id, { closeCode: 4009, closeReason: 'Stale session replaced' });
+        continue;
+      }
+
+      // Mesma aba / mesma instância de app reconectando após oscilação de rede
+      if (
+        currentClientInstanceId &&
+        meta?.clientInstanceId &&
+        meta.clientInstanceId === currentClientInstanceId
+      ) {
+        evictUserSession(existing.id, { closeCode: 4009, closeReason: 'Same instance reconnected' });
+        continue;
+      }
+
+      liveConflicts.push({ user: existing, meta });
+    }
+
+    if (!liveConflicts.length) return { conflict: null };
+
+    if (!forceTakeover) {
+      const primary = liveConflicts[0];
+      const existingClientType = liveConflicts.some((c) => c.meta?.clientType === 'desktop')
+        ? 'desktop'
+        : primary.meta?.clientType || 'web';
+      const inVoiceChannel = liveConflicts.some((c) => Boolean(c.user.channelId));
+      const sameIp = liveConflicts.some((c) => Boolean(c.meta?.ip && c.meta.ip === clientIp));
+
+      let message;
+      if (existingClientType === 'desktop' && currentClientType === 'web') {
+        message =
+          'Sua conta já está conectada no Aplicativo Desktop. Não é permitido ficar logado no aplicativo e no navegador ao mesmo tempo.';
+      } else if (existingClientType === 'web' && currentClientType === 'desktop') {
+        message =
+          'Sua conta já está conectada no Navegador. Não é permitido ficar logado no aplicativo e no navegador ao mesmo tempo.';
+      } else if (existingClientType === 'desktop') {
+        message =
+          'Sua conta já está conectada no Aplicativo Desktop em outro dispositivo. Não é permitido ficar logado em dois lugares ao mesmo tempo.';
+      } else {
+        message =
+          'Sua conta já está conectada em outro Navegador ou aba. Não é permitido ficar logado em dois lugares ao mesmo tempo.';
+      }
+
+      return {
+        conflict: {
+          type: 'session-conflict',
+          code: 'ACCOUNT_ALREADY_CONNECTED',
+          username,
+          existingClientType,
+          currentClientType,
+          sameClientType: existingClientType === currentClientType,
+          sameIp,
+          inVoiceChannel,
+          activeCount: liveConflicts.length,
+          message
+        }
+      };
+    }
+
+    // forceTakeover === true: derruba imediatamente todas as sessões anteriores antes de aceitar a nova
+    for (const { user: oldUser, meta } of liveConflicts) {
+      const oldType = meta?.clientType || 'web';
+      const sameIp = Boolean(meta?.ip && meta.ip === clientIp);
+      const shouldCloseDesktop = oldType === 'desktop' && currentClientType === 'web';
+      evictUserSession(oldUser.id, {
+        replacePayload: {
+          type: 'session-replaced',
+          code: 'SESSION_REPLACED',
+          replacedBy: currentClientType,
+          sameIp,
+          closeDesktopApp: shouldCloseDesktop,
+          message:
+            currentClientType === 'desktop'
+              ? 'Sua conta foi conectada no Aplicativo Desktop. Esta sessão foi encerrada porque só é permitido 1 acesso por vez.'
+              : 'Sua conta foi conectada em um Navegador. Esta sessão foi encerrada porque só é permitido 1 acesso por vez.'
+        },
+        closeCode: 4009,
+        closeReason: 'Session replaced'
+      });
+    }
+
+    return { conflict: null };
+  }
+
   function getFallbackServerId(username, excludeServerId = null) {
     const list = userStore.getUserServers(username);
     const next = list.find((s) => s.id !== excludeServerId);
@@ -990,6 +1129,7 @@ export function createOpenSpeakServer(overrides = {}) {
 
   wss.on('connection', (ws, req) => {
     let userId = null;
+    let helloInProgress = false;
     const clientIp = extractClientIp(req);
     ws.isAlive = true;
     ws.missedHeartbeats = 0;
@@ -1029,155 +1169,196 @@ export function createOpenSpeakServer(overrides = {}) {
       }
 
       if (msg.type === 'hello') {
-        if (!userId) {
-          const account = userStore.verifySessionToken(msg.token);
-          if (!account) {
-            sendJson(ws, {
-              type: 'error',
-              code: 'AUTH_REQUIRED',
-              message: 'Sessão inválida ou expirada. Faça login novamente.'
-            });
-            ws.close(4002, 'Auth required');
-            return;
-          }
+        if (!userId && !helloInProgress) {
+          helloInProgress = true;
+          try {
+            const account = userStore.verifySessionToken(msg.token);
+            if (!account) {
+              sendJson(ws, {
+                type: 'error',
+                code: 'AUTH_REQUIRED',
+                message: 'Sessão inválida ou expirada. Faça login novamente.'
+              });
+              ws.close(4002, 'Auth required');
+              return;
+            }
 
-          let activeServerId = null;
-          let inviteNotice = '';
-          let expiredInvite = false;
-          let inviteError = '';
+            const currentClientType = msg.clientType === 'desktop' ? 'desktop' : 'web';
+            const currentClientInstanceId =
+              typeof msg.clientInstanceId === 'string' ? msg.clientInstanceId.trim().slice(0, 64) : '';
+            const forceTakeover = Boolean(msg.forceTakeover);
 
-          const rawInvite = extractInviteCode(msg.inviteCode || '');
-          if (rawInvite) {
-            const targetSrv = userStore.getServerByInvite(rawInvite);
-            if (!targetSrv) {
-              expiredInvite = true;
-              inviteError = 'Este link de convite expirou, foi renovado ou o servidor foi excluído.';
-            } else if (userStore.getServerBan(targetSrv.id, clientIp)) {
-              inviteError = `Você está banido do servidor "${targetSrv.name}".`;
-            } else {
-              const joinSrv = await userStore.joinServerByInvite(account.username, rawInvite);
-              if (joinSrv.ok) {
-                activeServerId = joinSrv.server.id;
-                if (!joinSrv.alreadyMember) {
-                  inviteNotice = `Você entrou no servidor "${joinSrv.server.name}"!`;
+            if (!forceTakeover) {
+              const preCheck = resolveSessionConflicts(account.username, {
+                currentClientType,
+                currentClientInstanceId,
+                clientIp,
+                forceTakeover: false
+              });
+              if (preCheck.conflict) {
+                sendJson(ws, preCheck.conflict);
+                return;
+              }
+            }
+
+            let activeServerId = null;
+            let inviteNotice = '';
+            let expiredInvite = false;
+            let inviteError = '';
+
+            const rawInvite = extractInviteCode(msg.inviteCode || '');
+            if (rawInvite) {
+              const targetSrv = userStore.getServerByInvite(rawInvite);
+              if (!targetSrv) {
+                expiredInvite = true;
+                inviteError = 'Este link de convite expirou, foi renovado ou o servidor foi excluído.';
+              } else if (userStore.getServerBan(targetSrv.id, clientIp)) {
+                inviteError = `Você está banido do servidor "${targetSrv.name}".`;
+              } else {
+                const joinSrv = await userStore.joinServerByInvite(account.username, rawInvite);
+                if (joinSrv.ok) {
+                  activeServerId = joinSrv.server.id;
+                  if (!joinSrv.alreadyMember) {
+                    inviteNotice = `Você entrou no servidor "${joinSrv.server.name}"!`;
+                  }
                 }
               }
-            }
-          } else if (typeof msg.serverId === 'string' && msg.serverId.trim()) {
-            const reqSrvId = msg.serverId.trim();
-            if (
-              userStore.getServerMember(reqSrvId, account.username) &&
-              !userStore.getServerBan(reqSrvId, clientIp)
-            ) {
-              activeServerId = reqSrvId;
-            }
-          }
-
-          const userServers = userStore.getUserServers(account.username);
-          if (!activeServerId) {
-            const firstAllowed = userServers.find((s) => !userStore.getServerBan(s.id, clientIp));
-            activeServerId = firstAllowed ? firstAllowed.id : null;
-          }
-
-          const member = activeServerId
-            ? userStore.getServerMember(activeServerId, account.username) || {
-                role: 'user',
-                roleName: 'Usuário',
-                roleColor: '',
-                permissions: resolvePermissions('user')
+            } else if (typeof msg.serverId === 'string' && msg.serverId.trim()) {
+              const reqSrvId = msg.serverId.trim();
+              if (
+                userStore.getServerMember(reqSrvId, account.username) &&
+                !userStore.getServerBan(reqSrvId, clientIp)
+              ) {
+                activeServerId = reqSrvId;
               }
-            : {
-                role: 'user',
-                roleName: 'Usuário',
-                roleColor: '',
-                permissions: resolvePermissions('user')
-              };
+            }
 
-          const activeSrv = activeServerId ? userStore.getServer(activeServerId) : null;
-          if (activeServerId) {
-            roomManager.ensureServer(activeServerId);
-          }
+            if (ws.readyState !== WebSocket.OPEN) {
+              return;
+            }
 
-          userId = crypto.randomBytes(6).toString('hex');
-          socketsByUserId.set(userId, ws);
+            // Checagem final síncrona (sem await até addUser) — garante zero condição de corrida para sessões simultâneas
+            const finalCheck = resolveSessionConflicts(account.username, {
+              currentClientType,
+              currentClientInstanceId,
+              clientIp,
+              forceTakeover
+            });
+            if (finalCheck.conflict) {
+              sendJson(ws, finalCheck.conflict);
+              return;
+            }
 
-          const displayNick = account.nickname || account.username;
-          const joined = roomManager.addUser(userId, displayNick, {
-            ip: clientIp,
-            serverId: activeServerId,
-            username: account.username,
-            tag: account.tag || '',
-            memberSince: account.createdAt || null,
-            role: member.role,
-            roleName: member.roleName,
-            roleColor: member.roleColor,
-            permissions: member.permissions,
-            channelId: activeServerId && typeof msg.channelId === 'string' ? msg.channelId : null,
-            password: typeof msg.password === 'string' ? msg.password : ''
-          });
+            const userServers = userStore.getUserServers(account.username);
+            if (!activeServerId) {
+              const firstAllowed = userServers.find((s) => !userStore.getServerBan(s.id, clientIp));
+              activeServerId = firstAllowed ? firstAllowed.id : null;
+            }
 
-          const activeSrvInfo = activeSrv
-            ? userServers.find((s) => s.id === activeServerId) || {
-                id: activeSrv.id,
-                name: activeSrv.name,
-                icon: activeSrv.icon || '',
-                inviteCode: activeSrv.inviteCode,
-                afkEnabled: Boolean(activeSrv.afkEnabled),
-                afkTimeoutMinutes: Math.max(1, Math.min(240, Number(activeSrv.afkTimeoutMinutes) || 10)),
-                afkChannelId: activeSrv.afkChannelId || null,
-                isMain: activeSrv.id === DEFAULT_SERVER_ID,
-                isOwner: activeSrv.ownerUsername.toLowerCase() === account.username.toLowerCase(),
-                role: member.role,
-                permissions: member.permissions
-              }
-            : null;
+            const member = activeServerId
+              ? userStore.getServerMember(activeServerId, account.username) || {
+                  role: 'user',
+                  roleName: 'Usuário',
+                  roleColor: '',
+                  permissions: resolvePermissions('user')
+                }
+              : {
+                  role: 'user',
+                  roleName: 'Usuário',
+                  roleColor: '',
+                  permissions: resolvePermissions('user')
+                };
 
-          sendJson(ws, {
-            type: 'welcome',
-            userId,
-            username: account.username,
-            nickname: displayNick,
-            tag: account.tag || '',
-            email: userStore.getAccountPrivate(account.username)?.email || '',
-            role: member.role,
-            roleName: member.roleName,
-            roleColor: member.roleColor,
-            permissions: member.permissions,
-            serverRoles: activeServerId ? userStore.listServerRoles(activeServerId) : [],
-            isGlobalAdmin: account.role === 'admin',
-            createdAt: account.createdAt,
-            storageType: userStore.storageType,
-            activeServerId,
-            activeServer: activeSrvInfo,
-            servers: userServers,
-            serverName: activeSrv ? activeSrv.name : '',
-            iceServers: config.iceServers,
-            voiceServerId: joined.voiceServerId || null,
-            voiceServerName: joined.voiceServerId && activeSrv ? activeSrv.name : '',
-            currentChannelId: joined.channelId || null,
-            channelName: joined.channelName || null,
-            channelMuted: Boolean(joined.channelMuted),
-            channelAfk: Boolean(joined.channelAfk),
-            peers: joined.peers,
-            messages: joined.messages,
-            passwordRequiredChannel: joined.passwordRequiredChannel,
-            notice: inviteNotice,
-            expiredInvite,
-            inviteError,
-            state: activeServerId
-              ? roomManager.getPublicState(activeServerId)
-              : { serverId: null, channels: [], totalUsers: 0 }
-          });
+            const activeSrv = activeServerId ? userStore.getServer(activeServerId) : null;
+            if (activeServerId) {
+              roomManager.ensureServer(activeServerId);
+            }
 
-          if (joined.channelId) {
-            broadcastChannel(
-              joined.channelId,
-              { type: 'peer-joined', channelId: joined.channelId, user: joined.user },
-              userId
-            );
-          }
-          if (activeServerId) {
-            broadcastState(activeServerId);
+            userId = crypto.randomBytes(6).toString('hex');
+            socketsByUserId.set(userId, ws);
+
+            const displayNick = account.nickname || account.username;
+            const joined = roomManager.addUser(userId, displayNick, {
+              ip: clientIp,
+              serverId: activeServerId,
+              username: account.username,
+              tag: account.tag || '',
+              memberSince: account.createdAt || null,
+              role: member.role,
+              roleName: member.roleName,
+              roleColor: member.roleColor,
+              permissions: member.permissions,
+              channelId: activeServerId && typeof msg.channelId === 'string' ? msg.channelId : null,
+              password: typeof msg.password === 'string' ? msg.password : '',
+              clientType: currentClientType,
+              clientInstanceId: currentClientInstanceId
+            });
+
+            const activeSrvInfo = activeSrv
+              ? userServers.find((s) => s.id === activeServerId) || {
+                  id: activeSrv.id,
+                  name: activeSrv.name,
+                  icon: activeSrv.icon || '',
+                  inviteCode: activeSrv.inviteCode,
+                  afkEnabled: Boolean(activeSrv.afkEnabled),
+                  afkTimeoutMinutes: Math.max(1, Math.min(240, Number(activeSrv.afkTimeoutMinutes) || 10)),
+                  afkChannelId: activeSrv.afkChannelId || null,
+                  isMain: activeSrv.id === DEFAULT_SERVER_ID,
+                  isOwner: activeSrv.ownerUsername.toLowerCase() === account.username.toLowerCase(),
+                  role: member.role,
+                  permissions: member.permissions
+                }
+              : null;
+
+            sendJson(ws, {
+              type: 'welcome',
+              userId,
+              username: account.username,
+              nickname: displayNick,
+              tag: account.tag || '',
+              email: userStore.getAccountPrivate(account.username)?.email || '',
+              role: member.role,
+              roleName: member.roleName,
+              roleColor: member.roleColor,
+              permissions: member.permissions,
+              serverRoles: activeServerId ? userStore.listServerRoles(activeServerId) : [],
+              isGlobalAdmin: account.role === 'admin',
+              createdAt: account.createdAt,
+              storageType: userStore.storageType,
+              activeServerId,
+              activeServer: activeSrvInfo,
+              servers: userServers,
+              serverName: activeSrv ? activeSrv.name : '',
+              iceServers: config.iceServers,
+              voiceServerId: joined.voiceServerId || null,
+              voiceServerName: joined.voiceServerId && activeSrv ? activeSrv.name : '',
+              currentChannelId: joined.channelId || null,
+              channelName: joined.channelName || null,
+              channelMuted: Boolean(joined.channelMuted),
+              channelAfk: Boolean(joined.channelAfk),
+              peers: joined.peers,
+              messages: joined.messages,
+              passwordRequiredChannel: joined.passwordRequiredChannel,
+              notice: inviteNotice,
+              expiredInvite,
+              inviteError,
+              state: activeServerId
+                ? roomManager.getPublicState(activeServerId)
+                : { serverId: null, channels: [], totalUsers: 0 }
+            });
+
+            if (joined.channelId) {
+              broadcastChannel(
+                joined.channelId,
+                { type: 'peer-joined', channelId: joined.channelId, user: joined.user },
+                userId
+              );
+            }
+            if (activeServerId) {
+              broadcastState(activeServerId);
+            }
+          } finally {
+            helloInProgress = false;
           }
         }
         return;
@@ -2789,7 +2970,9 @@ export function createOpenSpeakServer(overrides = {}) {
 
     ws.on('close', (code) => {
       if (!userId) return;
-      socketsByUserId.delete(userId);
+      if (socketsByUserId.get(userId) === ws) {
+        socketsByUserId.delete(userId);
+      }
       const removed = roomManager.removeUser(userId);
       if (removed) {
         if (isMainModule) {
@@ -2902,6 +3085,16 @@ export function createOpenSpeakServer(overrides = {}) {
   }, afkCheckIntervalMs);
   afkCheckInterval.unref();
 
+  const keepAliveUrl = String(
+    config.keepAliveUrl !== undefined
+      ? config.keepAliveUrl
+      : process.env.KEEP_ALIVE_URL || process.env.RENDER_EXTERNAL_URL || ''
+  )
+    .trim()
+    .replace(/\/+$/, '');
+  const keepAliveIntervalMs = Math.max(60_000, Number(config.keepAliveIntervalMs) || 10 * 60 * 1000);
+  let keepAliveTimer = null;
+
   async function start() {
     await userStore.init();
     roomManager.loadPersistedChannels(userStore.listChannels());
@@ -2921,6 +3114,23 @@ export function createOpenSpeakServer(overrides = {}) {
       });
     });
 
+    if (keepAliveUrl && /^https?:\/\//i.test(keepAliveUrl)) {
+      const pingSelfHealth = () => {
+        const controller = new AbortController();
+        const abortTimer = setTimeout(() => controller.abort(), 15000);
+        abortTimer.unref?.();
+        fetch(`${keepAliveUrl}/api/health`, {
+          method: 'GET',
+          headers: { 'User-Agent': 'RicardinhoSpeak-KeepAlive/1.0' },
+          signal: controller.signal
+        })
+          .catch(() => {})
+          .finally(() => clearTimeout(abortTimer));
+      };
+      keepAliveTimer = setInterval(pingSelfHealth, keepAliveIntervalMs);
+      keepAliveTimer.unref();
+    }
+
     const address = server.address();
     const actualPort = typeof address === 'object' && address ? address.port : config.port;
     return {
@@ -2929,6 +3139,7 @@ export function createOpenSpeakServer(overrides = {}) {
       port: actualPort,
       storageType: userStore.storageType,
       mailProvider: mailer.provider || null,
+      keepAliveEnabled: Boolean(keepAliveTimer),
       url: `${protocol}://localhost:${actualPort}`
     };
   }
@@ -2936,6 +3147,10 @@ export function createOpenSpeakServer(overrides = {}) {
   async function close() {
     clearInterval(heartbeatInterval);
     clearInterval(afkCheckInterval);
+    if (keepAliveTimer) {
+      clearInterval(keepAliveTimer);
+      keepAliveTimer = null;
+    }
     pendingRegistrations.close();
     mediaStore.close();
     for (const client of wss.clients) {
@@ -2956,9 +3171,12 @@ if (isMainModule) {
   const app = createOpenSpeakServer();
   app
     .start()
-    .then(({ url, host, port, storageType, mailProvider }) => {
+    .then(({ url, host, port, storageType, mailProvider, keepAliveEnabled }) => {
       console.log(`🎙️  Ricardinho Speak rodando em ${url} (bind ${host}:${port})`);
       console.log(`💾 Banco de contas: ${storageType === 'postgresql' ? 'PostgreSQL (DATABASE_URL)' : 'Arquivo local (data/users.json)'}`);
+      if (keepAliveEnabled) {
+        console.log('💓 Keep-alive interno ativo (GET /api/health periódico)');
+      }
       if (app.config.requireEmailVerification) {
         console.log(
           mailProvider

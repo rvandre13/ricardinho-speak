@@ -10,6 +10,20 @@ const IS_TAURI = Boolean(
     window.location.hostname === 'tauri.localhost' ||
     window.location.protocol === 'tauri:'
 );
+const CLIENT_TYPE = IS_TAURI ? 'desktop' : 'web';
+const CLIENT_INSTANCE_ID = (() => {
+  try {
+    if (window.crypto?.randomUUID) return window.crypto.randomUUID();
+  } catch {}
+  return `${CLIENT_TYPE}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+})();
+
+function getDefaultServerOrigin() {
+  if (!IS_TAURI && /^https?:$/i.test(window.location.protocol)) {
+    return window.location.origin;
+  }
+  return DEFAULT_CLOUD_SERVER;
+}
 
 const DEFAULT_PREFS = {
   audioMigrationVersion: AUDIO_MIGRATION_VERSION,
@@ -135,14 +149,10 @@ function loadPrefs() {
         localStorage.setItem(PREFS_KEY, JSON.stringify(merged));
       } catch {}
     }
-    // Corrige perfis antigos do App Desktop que ficaram presos em localhost:3000 sem sessão ativa
-    if (
-      IS_TAURI &&
-      (!merged.serverUrl ||
-        (/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?\/?$/i.test(merged.serverUrl) &&
-          !merged.sessionsByServer?.[merged.serverUrl]?.token))
-    ) {
-      merged.serverUrl = DEFAULT_CLOUD_SERVER;
+    // Força sempre o servidor padrão (endereço oculto e unificado para todos os usuários)
+    const defaultOrigin = getDefaultServerOrigin();
+    if (merged.serverUrl !== defaultOrigin) {
+      merged.serverUrl = defaultOrigin;
       try {
         localStorage.setItem(PREFS_KEY, JSON.stringify(merged));
       } catch {}
@@ -511,6 +521,20 @@ const el = {
   modalInviteExpired: document.getElementById('modal-invite-expired'),
   inviteExpiredMessage: document.getElementById('invite-expired-message'),
 
+  modalSessionConflict: document.getElementById('modal-session-conflict'),
+  sessionConflictMessage: document.getElementById('session-conflict-message'),
+  sessionConflictVoiceNote: document.getElementById('session-conflict-voice-note'),
+  btnConflictUseHere: document.getElementById('btn-conflict-use-here'),
+  btnConflictKeepOther: document.getElementById('btn-conflict-keep-other'),
+  btnConflictSwitchAccount: document.getElementById('btn-conflict-switch-account'),
+
+  modalSessionClosed: document.getElementById('modal-session-closed'),
+  sessionClosedTitle: document.getElementById('session-closed-title'),
+  sessionClosedMessage: document.getElementById('session-closed-message'),
+  sessionClosedHint: document.getElementById('session-closed-hint'),
+  btnSessionClosedLogin: document.getElementById('btn-session-closed-login'),
+  btnSessionClosedExit: document.getElementById('btn-session-closed-exit'),
+
   modalAfkMoved: document.getElementById('modal-afk-moved'),
   afkMovedMessage: document.getElementById('afk-moved-message'),
 
@@ -662,6 +686,11 @@ const state = {
   ws: null,
   connected: false,
   intentionalDisconnect: false,
+  sessionConflictActive: false,
+  sessionClosedOverlayActive: false,
+  pendingHelloPayload: null,
+  nextHelloForceTakeover: false,
+  pendingEnableMic: false,
   reconnectTimer: null,
   pingTimer: null,
   keepaliveWorker: null,
@@ -982,15 +1011,12 @@ function applyPrefsToAudioAndUi() {
   audio.setMasterVolume(prefs.masterVolume / 100);
 
   el.inputUsername.value = prefs.nickname || '';
-  el.inputServerUrl.value =
-    prefs.serverUrl ||
-    (!IS_TAURI && /^https?:$/i.test(window.location.protocol)
-      ? window.location.origin
-      : DEFAULT_CLOUD_SERVER);
-  if (IS_TAURI && el.serverUrlToggleRow && el.serverUrlGroup) {
-    el.serverUrlToggleRow.classList.remove('hidden');
-    el.serverUrlGroup.classList.add('hidden');
-  }
+  const defaultOrigin = getDefaultServerOrigin();
+  prefs.serverUrl = defaultOrigin;
+  el.inputServerUrl.value = defaultOrigin;
+  el.serverUrlToggleRow?.classList.add('hidden');
+  el.serverUrlGroup?.classList.add('hidden');
+  el.bookmarksSection?.classList.add('hidden');
   el.sliderMasterVol.value = String(prefs.masterVolume);
   el.masterVolLabel.textContent = `${prefs.masterVolume}%`;
   renderBookmarks();
@@ -1213,7 +1239,7 @@ function populateProfileModal() {
     el.profileCreatedAt.textContent = 'Conta ativa';
   }
 
-  el.profileServer.textContent = state.serverOrigin || '-';
+  el.profileServer.textContent = 'Ricardinho Speak Cloud';
   const ch = findChannelById(state.currentChannelId);
   el.profileChannel.textContent = ch ? `# ${ch.name}` : '-';
   el.changePassError.classList.add('hidden');
@@ -1377,7 +1403,7 @@ function refreshSavedSessionBanner() {
   if (saved && saved.token && saved.username) {
     const roleLabel = saved.role === 'admin' ? 'Admin' : saved.role === 'mod' ? 'Moderador' : 'Usuário';
     el.savedSessionUser.textContent = `${saved.username} (${roleLabel})`;
-    el.savedSessionServer.textContent = origin;
+    el.savedSessionServer.textContent = 'Sessão salva pronta para entrar';
     el.savedSessionBox.classList.remove('hidden');
   } else {
     el.savedSessionBox.classList.add('hidden');
@@ -1837,43 +1863,8 @@ function openServerContextMenu(srv, x, y) {
 }
 
 function renderBookmarks() {
-  el.bookmarksList.replaceChildren();
-  if (!prefs.bookmarks.length) {
-    el.bookmarksSection.classList.add('hidden');
-    return;
-  }
-  el.bookmarksSection.classList.remove('hidden');
-
-  for (const url of prefs.bookmarks) {
-    const item = document.createElement('div');
-    item.className = 'bookmark-item';
-
-    const label = document.createElement('span');
-    label.className = 'bookmark-url';
-    label.textContent = url;
-    label.title = url;
-
-    const del = document.createElement('button');
-    del.type = 'button';
-    del.className = 'channel-del-btn';
-    del.textContent = '×';
-    del.title = 'Remover favorito';
-    del.addEventListener('click', (e) => {
-      e.stopPropagation();
-      prefs.bookmarks = prefs.bookmarks.filter((b) => b !== url);
-      savePrefs(prefs);
-      renderBookmarks();
-    });
-
-    item.addEventListener('click', () => {
-      el.inputServerUrl.value = url;
-      refreshSavedSessionBanner();
-      showToast('Servidor selecionado dos favoritos.');
-    });
-
-    item.append(label, del);
-    el.bookmarksList.appendChild(item);
-  }
+  el.bookmarksList?.replaceChildren();
+  el.bookmarksSection?.classList.add('hidden');
 }
 
 function acquireTabLock() {
@@ -1896,6 +1887,88 @@ function releaseTabLock() {
   }
 }
 
+async function requestExitCurrentClient() {
+  if (IS_TAURI && window.__TAURI__?.core?.invoke) {
+    try {
+      await window.__TAURI__.core.invoke('exit_app');
+      return true;
+    } catch {}
+  }
+  try {
+    window.close();
+  } catch {}
+  return false;
+}
+
+function showSessionClosedOverlay({ title, message, hint }) {
+  state.sessionConflictActive = false;
+  state.sessionClosedOverlayActive = true;
+  state.intentionalDisconnect = true;
+  closeModal('modal-session-conflict');
+  closeModal('modal-connect');
+  if (el.sessionClosedTitle) el.sessionClosedTitle.textContent = title || 'Sessão encerrada';
+  if (el.sessionClosedMessage) {
+    el.sessionClosedMessage.textContent =
+      message || 'Esta sessão foi encerrada porque só é permitido 1 acesso por conta ao mesmo tempo.';
+  }
+  if (el.sessionClosedHint) {
+    el.sessionClosedHint.textContent =
+      hint || (IS_TAURI ? 'Você pode fechar o aplicativo ou voltar para o login.' : 'Você pode fechar esta aba com segurança.');
+  }
+  if (el.btnSessionClosedExit) {
+    el.btnSessionClosedExit.textContent = IS_TAURI ? 'Fechar Aplicativo' : 'Fechar esta aba';
+  }
+  openModal('modal-session-closed');
+}
+
+function openSessionConflictModal(conflict) {
+  state.sessionConflictActive = true;
+  state.sessionClosedOverlayActive = false;
+  stopPingLoop();
+  setConnectionUi('offline', 'Sessão duplicada');
+
+  const existingType = conflict?.existingClientType === 'desktop' ? 'desktop' : 'web';
+  const currentType = conflict?.currentClientType === 'desktop' ? 'desktop' : CLIENT_TYPE;
+
+  if (el.sessionConflictMessage) {
+    el.sessionConflictMessage.textContent =
+      conflict?.message ||
+      'Sua conta já está conectada em outro local. Não é permitido ficar logado em dois lugares ao mesmo tempo.';
+  }
+  if (el.sessionConflictVoiceNote) {
+    el.sessionConflictVoiceNote.classList.toggle('hidden', !conflict?.inVoiceChannel);
+  }
+
+  let useHereLabel = 'Continuar aqui e desconectar o outro acesso';
+  let keepOtherLabel = 'Manter o outro acesso e fechar aqui';
+
+  if (currentType === 'web' && existingType === 'desktop') {
+    useHereLabel = 'Continuar no Navegador e fechar o Aplicativo';
+    keepOtherLabel = 'Manter o Aplicativo e fechar este Navegador';
+  } else if (currentType === 'desktop' && existingType === 'web') {
+    useHereLabel = 'Continuar no Aplicativo e desconectar o Navegador';
+    keepOtherLabel = 'Manter o Navegador e fechar o Aplicativo';
+  } else if (currentType === 'desktop' && existingType === 'desktop') {
+    useHereLabel = 'Continuar neste PC e desconectar o outro PC';
+    keepOtherLabel = 'Manter no outro PC e fechar o Aplicativo aqui';
+  } else {
+    useHereLabel = 'Continuar aqui e desconectar o outro navegador';
+    keepOtherLabel = 'Manter o outro navegador e encerrar aqui';
+  }
+
+  if (el.btnConflictUseHere) {
+    el.btnConflictUseHere.textContent = useHereLabel;
+    el.btnConflictUseHere.disabled = false;
+  }
+  if (el.btnConflictKeepOther) {
+    el.btnConflictKeepOther.textContent = keepOtherLabel;
+    el.btnConflictKeepOther.disabled = false;
+  }
+
+  closeModal('modal-connect');
+  openModal('modal-session-conflict');
+}
+
 function connectWebSocket() {
   clearTimeout(state.reconnectTimer);
   if (!state.authToken) {
@@ -1906,11 +1979,14 @@ function connectWebSocket() {
     return;
   }
   state.intentionalDisconnect = false;
+  state.sessionConflictActive = false;
+  state.sessionClosedOverlayActive = false;
+  closeModal('modal-session-closed');
   setConnectionUi('connecting', 'Conectando...');
 
   let wsUrl;
   try {
-    state.serverOrigin = normalizeServerOrigin(prefs.serverUrl || el.inputServerUrl.value);
+    state.serverOrigin = normalizeServerOrigin(getDefaultServerOrigin());
     wsUrl = buildWsUrlFromOrigin(state.serverOrigin);
   } catch {
     showToast('Endereço de servidor inválido.', true);
@@ -1923,22 +1999,34 @@ function connectWebSocket() {
   state.ws = ws;
 
   ws.onopen = () => {
+    if (state.ws !== ws) return;
     acquireTabLock();
     const pendingInvite = INITIAL_INVITE_CODE;
     const pendingChannel = INITIAL_CHANNEL_ID;
     INITIAL_INVITE_CODE = null;
     INITIAL_CHANNEL_ID = null;
-    sendWs({
+    const forceTakeover = Boolean(state.nextHelloForceTakeover);
+    state.nextHelloForceTakeover = false;
+    const helloPayload = {
       type: 'hello',
       token: state.authToken,
-      inviteCode: pendingInvite || undefined,
-      serverId: pendingInvite ? undefined : prefs.lastServerByOrigin?.[state.serverOrigin] || undefined,
-      channelId: state.currentChannelId || pendingChannel || undefined
-    });
+      clientType: CLIENT_TYPE,
+      clientInstanceId: CLIENT_INSTANCE_ID,
+      forceTakeover: forceTakeover || undefined,
+      inviteCode: pendingInvite || state.pendingHelloPayload?.inviteCode || undefined,
+      serverId:
+        pendingInvite || state.pendingHelloPayload?.inviteCode
+          ? undefined
+          : prefs.lastServerByOrigin?.[state.serverOrigin] || undefined,
+      channelId: state.currentChannelId || pendingChannel || state.pendingHelloPayload?.channelId || undefined
+    };
+    state.pendingHelloPayload = helloPayload;
+    sendWs(helloPayload);
     startPingLoop();
   };
 
   ws.onmessage = async (event) => {
+    if (state.ws !== ws) return;
     let msg;
     try {
       msg = JSON.parse(event.data);
@@ -1947,7 +2035,56 @@ function connectWebSocket() {
     }
 
     switch (msg.type) {
+      case 'session-conflict': {
+        openSessionConflictModal(msg);
+        break;
+      }
+
+      case 'session-replaced': {
+        state.intentionalDisconnect = true;
+        state.sessionConflictActive = false;
+        state.pendingHelloPayload = null;
+        stopPingLoop();
+        stopScreenShare({ notifyServer: false, silent: true });
+        stopWatchingScreen({ notifyServer: false, silent: true });
+        rtc.closeAll();
+        audio.stopRawMic();
+        audio.playCue('alert');
+
+        const replacedMsg =
+          msg.message ||
+          'Sua conta foi conectada em outro local. Esta sessão foi encerrada porque só é permitido 1 acesso por vez.';
+
+        if (IS_TAURI && msg.closeDesktopApp) {
+          showSessionClosedOverlay({
+            title: 'Aplicativo encerrado',
+            message: replacedMsg,
+            hint: 'Fechando o Ricardinho Speak Desktop...'
+          });
+          requestExitCurrentClient();
+        } else {
+          showSessionClosedOverlay({
+            title: 'Sessão encerrada',
+            message: replacedMsg,
+            hint: IS_TAURI
+              ? 'Sua conta foi aberta em outro computador. Você pode fechar o aplicativo ou voltar para o login.'
+              : 'Você pode fechar esta aba com segurança.'
+          });
+          if (!IS_TAURI) {
+            try {
+              window.close();
+            } catch {}
+          }
+        }
+        break;
+      }
+
       case 'welcome': {
+        state.sessionConflictActive = false;
+        state.sessionClosedOverlayActive = false;
+        state.pendingHelloPayload = null;
+        closeModal('modal-session-conflict');
+        closeModal('modal-session-closed');
         state.connected = true;
         state.userId = msg.userId;
         state.username = msg.username || state.username;
@@ -2018,6 +2155,17 @@ function connectWebSocket() {
           openInviteExpiredModal(msg.inviteError);
         } else if (msg.inviteError) {
           showToast(msg.inviteError, true);
+        }
+
+        if (state.pendingEnableMic) {
+          state.pendingEnableMic = false;
+          if (!audio.rawMicStream) {
+            await setupMicrophone(true);
+          }
+        } else if (!audio.rawMicStream) {
+          el.audioBannerText.textContent = 'Você entrou em modo ouvinte (microfone desativado).';
+          el.audioBanner.classList.remove('hidden');
+          updateVoiceModeLabel();
         }
 
         if (audio.muted || audio.deafened) {
@@ -2473,7 +2621,8 @@ function connectWebSocket() {
     }
   };
 
-  ws.onclose = () => {
+  ws.onclose = (closeEvent) => {
+    if (state.ws && state.ws !== ws) return;
     stopPingLoop();
     stopScreenShare({ notifyServer: false, silent: true });
     stopWatchingScreen({ notifyServer: false, silent: true });
@@ -2482,7 +2631,21 @@ function connectWebSocket() {
     rtc.closeAll();
     updateVoicePingSummary();
 
-    if (state.intentionalDisconnect) {
+    if (closeEvent?.code === 4009 && !state.sessionClosedOverlayActive && !state.sessionConflictActive) {
+      state.intentionalDisconnect = true;
+      audio.stopRawMic();
+      showSessionClosedOverlay({
+        title: 'Sessão encerrada',
+        message: 'Sua conta foi conectada em outro local. Esta sessão foi desconectada porque só é permitido 1 acesso por vez.'
+      });
+    }
+
+    if (state.sessionConflictActive) {
+      setConnectionUi('offline', 'Sessão duplicada');
+      return;
+    }
+
+    if (state.intentionalDisconnect || state.sessionClosedOverlayActive) {
       releaseTabLock();
       state.sessionAdminToken = '';
       state.servers = [];
@@ -2503,7 +2666,9 @@ function connectWebSocket() {
       el.onlineCount.textContent = '0 online';
       el.channelTree.replaceChildren();
       refreshSavedSessionBanner();
-      openModal('modal-connect');
+      if (!state.sessionClosedOverlayActive) {
+        openModal('modal-connect');
+      }
     } else {
       setConnectionUi('connecting', 'Reconectando...');
       state.reconnectTimer = setTimeout(connectWebSocket, 1800);
@@ -2511,6 +2676,7 @@ function connectWebSocket() {
   };
 
   ws.onerror = () => {
+    if (state.ws !== ws) return;
     ws.close();
   };
 }
@@ -2561,7 +2727,14 @@ document.addEventListener('visibilitychange', () => {
   const wasHiddenMs = hiddenAt ? Date.now() - hiddenAt : 0;
   hiddenAt = 0;
 
-  if (!state.connected && !state.intentionalDisconnect && prefs.nickname && el.modalConnect.classList.contains('hidden')) {
+  if (
+    !state.connected &&
+    !state.intentionalDisconnect &&
+    !state.sessionConflictActive &&
+    !state.sessionClosedOverlayActive &&
+    prefs.nickname &&
+    el.modalConnect.classList.contains('hidden')
+  ) {
     connectWebSocket();
     return;
   }
@@ -5987,28 +6160,24 @@ el.inputServerUrl.addEventListener('change', refreshSavedSessionBanner);
 
 async function enterWithSession(origin, token, username, role, nickname = '') {
   const displayNick = nickname || username;
-  prefs.serverUrl = origin;
+  const resolvedOrigin = normalizeServerOrigin(origin || getDefaultServerOrigin());
+  prefs.serverUrl = resolvedOrigin;
   prefs.nickname = displayNick;
-  prefs.sessionsByServer[origin] = { token, username, role };
+  prefs.sessionsByServer[resolvedOrigin] = { token, username, role };
   savePrefs(prefs);
 
-  state.serverOrigin = origin;
-  audio.setNotificationConfig({ serverOrigin: origin });
+  state.serverOrigin = resolvedOrigin;
+  audio.setNotificationConfig({ serverOrigin: resolvedOrigin });
   state.authToken = token;
   state.username = username;
   state.nickname = displayNick;
   state.role = role || 'user';
+  state.pendingEnableMic = Boolean(el.checkEnableMic?.checked);
   el.selfNickname.textContent = displayNick;
   closeModal('modal-connect');
+  closeModal('modal-session-closed');
 
   await audio.ensureContext();
-  if (el.checkEnableMic.checked) {
-    await setupMicrophone(true);
-  } else {
-    el.audioBannerText.textContent = 'Você entrou em modo ouvinte (microfone desativado).';
-    el.audioBanner.classList.remove('hidden');
-    updateVoiceModeLabel();
-  }
 
   if (state.ws) {
     state.intentionalDisconnect = false;
@@ -6017,6 +6186,86 @@ async function enterWithSession(origin, token, username, role, nickname = '') {
   }
   connectWebSocket();
 }
+
+el.btnConflictUseHere?.addEventListener('click', () => {
+  if (el.btnConflictUseHere) el.btnConflictUseHere.disabled = true;
+  if (el.btnConflictKeepOther) el.btnConflictKeepOther.disabled = true;
+  state.sessionConflictActive = false;
+  closeModal('modal-session-conflict');
+  setConnectionUi('connecting', 'Transferindo sessão...');
+
+  if (state.ws && state.ws.readyState === WebSocket.OPEN && state.pendingHelloPayload) {
+    sendWs({ ...state.pendingHelloPayload, forceTakeover: true });
+    startPingLoop();
+  } else {
+    state.nextHelloForceTakeover = true;
+    connectWebSocket();
+  }
+});
+
+el.btnConflictKeepOther?.addEventListener('click', async () => {
+  state.sessionConflictActive = false;
+  state.intentionalDisconnect = true;
+  state.pendingHelloPayload = null;
+  state.pendingEnableMic = false;
+  audio.stopRawMic();
+  closeModal('modal-session-conflict');
+  if (state.ws) {
+    try {
+      state.ws.close(1000, 'Kept other session');
+    } catch {}
+  }
+
+  if (IS_TAURI) {
+    showSessionClosedOverlay({
+      title: 'Encerrando aplicativo...',
+      message: 'Você escolheu manter a outra sessão ativa. Fechando o Ricardinho Speak Desktop.',
+      hint: 'Se a janela não fechar automaticamente, clique no botão abaixo.'
+    });
+    await requestExitCurrentClient();
+  } else {
+    showSessionClosedOverlay({
+      title: 'Sessão encerrada neste navegador',
+      message: 'Você escolheu manter o outro acesso ativo. Nenhuma conexão duplicada foi aberta.',
+      hint: 'Você já pode fechar esta aba com segurança.'
+    });
+    await requestExitCurrentClient();
+  }
+});
+
+el.btnConflictSwitchAccount?.addEventListener('click', () => {
+  state.sessionConflictActive = false;
+  state.sessionClosedOverlayActive = false;
+  state.intentionalDisconnect = true;
+  state.pendingHelloPayload = null;
+  state.pendingEnableMic = false;
+  state.authToken = '';
+  audio.stopRawMic();
+  closeModal('modal-session-conflict');
+  if (state.ws) {
+    try {
+      state.ws.close(1000, 'Switch account');
+    } catch {}
+  }
+  refreshSavedSessionBanner();
+  openModal('modal-connect');
+});
+
+el.btnSessionClosedLogin?.addEventListener('click', () => {
+  state.sessionClosedOverlayActive = false;
+  state.sessionConflictActive = false;
+  state.intentionalDisconnect = true;
+  closeModal('modal-session-closed');
+  refreshSavedSessionBanner();
+  openModal('modal-connect');
+});
+
+el.btnSessionClosedExit?.addEventListener('click', async () => {
+  const closed = await requestExitCurrentClient();
+  if (!IS_TAURI && !closed) {
+    showToast('Seu navegador bloqueou o fechamento automático — pode fechar esta aba manualmente (Ctrl+W).');
+  }
+});
 
 el.btnQuickConnect.addEventListener('click', async () => {
   try {
