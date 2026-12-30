@@ -66,9 +66,16 @@ jobs:
           # Copia os assets visuais nas dimensões oficiais da Microsoft Store
           Copy-Item "src-tauri\msix\Assets\*.png" "$stage\Assets\"
 
-          # Copia o AppxManifest.xml sincronizando a versão 4-partes (ex: 3.1.3.0)
+          # Copia o AppxManifest.xml sincronizando APENAS o Version de <Identity> (sem tocar em MinVersion!)
           $manifest = Get-Content "src-tauri\msix\AppxManifest.xml" -Raw -Encoding UTF8
-          $manifest = $manifest -replace 'Version="[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+"', "Version=`"$msixVer`""
+          $manifest = $manifest -replace '(?<![A-Za-z])Version="[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+"', "Version=`"$msixVer`""
+          [xml]$checkXml = $manifest
+          if ($checkXml.Package.Identity.Version -ne $msixVer) {
+            throw "Versao do Identity invalida no AppxManifest.xml: $($checkXml.Package.Identity.Version)"
+          }
+          if ($checkXml.Package.Dependencies.TargetDeviceFamily.MinVersion -ne "10.0.19041.0") {
+            throw "MinVersion incorreta no AppxManifest.xml: $($checkXml.Package.Dependencies.TargetDeviceFamily.MinVersion)"
+          }
           [System.IO.File]::WriteAllText((Join-Path (Get-Location) "$stage\AppxManifest.xml"), $manifest, (New-Object System.Text.UTF8Encoding($false)))
 
           # Localiza o makeappx.exe mais recente do Windows SDK
