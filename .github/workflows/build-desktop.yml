@@ -51,6 +51,41 @@ jobs:
             npx --yes @tauri-apps/cli@2 build
           }
 
+      - name: Build Microsoft Store MSIX package (.msix)
+        shell: pwsh
+        run: |
+          $pkg = Get-Content "src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json
+          $msixVer = "$($pkg.version).0"
+          $stage = "msix-stage"
+          Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path "$stage\Assets" | Out-Null
+
+          # Copia o executável principal já compilado pelo Tauri
+          Copy-Item "src-tauri\target\release\open-speak-desktop.exe" "$stage\open-speak-desktop.exe"
+
+          # Copia os assets visuais nas dimensões oficiais da Microsoft Store
+          Copy-Item "src-tauri\msix\Assets\*.png" "$stage\Assets\"
+
+          # Copia o AppxManifest.xml sincronizando a versão 4-partes (ex: 3.1.3.0)
+          $manifest = Get-Content "src-tauri\msix\AppxManifest.xml" -Raw -Encoding UTF8
+          $manifest = $manifest -replace 'Version="[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+"', "Version=`"$msixVer`""
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location) "$stage\AppxManifest.xml"), $manifest, (New-Object System.Text.UTF8Encoding($false)))
+
+          # Localiza o makeappx.exe mais recente do Windows SDK
+          $makeAppx = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\makeappx.exe" |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $makeAppx) {
+            throw "makeappx.exe nao encontrado no Windows SDK."
+          }
+
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+          $outMsix = "release-assets\Ricardinho-Speak-Store.msix"
+          & $makeAppx.FullName pack /d $stage /p $outMsix /o /v
+          if ($LASTEXITCODE -ne 0) {
+            throw "Falha ao empacotar MSIX (exit $LASTEXITCODE)."
+          }
+          Write-Host "MSIX gerado com sucesso: $outMsix ($msixVer)"
+
       - name: Prepare direct installer & updater manifest (latest.json)
         shell: pwsh
         env:
@@ -94,6 +129,8 @@ jobs:
             ## Ricardinho Speak — Instalador para Windows
             Baixe **`Ricardinho-Speak-Installer.exe`** abaixo e execute para instalar o Ricardinho Speak no seu PC.
             As próximas versões serão baixadas e instaladas automaticamente ao abrir o aplicativo!
+
+            > **Pacote Microsoft Store:** **`Ricardinho-Speak-Store.msix`** disponível nos arquivos abaixo para envio direto no Microsoft Partner Center.
           make_latest: true
           files: |
             release-assets/*

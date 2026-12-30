@@ -145,6 +145,28 @@ extern "system" {
         lp_user_time: *mut FileTime,
     ) -> i32;
     fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+    fn GetCurrentPackageFullName(package_full_name_length: *mut u32, package_full_name: *mut u16) -> i32;
+}
+
+/// Detecta em tempo real se o app está rodando dentro de um pacote MSIX/Microsoft Store.
+/// Quando verdadeiro, o updater externo é desativado (a própria Store gerencia atualizações)
+/// e o reparo manual de atalhos é ignorado.
+#[cfg(target_os = "windows")]
+fn is_running_in_msix_package() -> bool {
+    const APPMODEL_ERROR_NO_PACKAGE: i32 = 15700;
+    let mut len: u32 = 0;
+    let rc = unsafe { GetCurrentPackageFullName(&mut len, std::ptr::null_mut()) };
+    rc != APPMODEL_ERROR_NO_PACKAGE
+}
+
+#[cfg(not(target_os = "windows"))]
+fn is_running_in_msix_package() -> bool {
+    false
+}
+
+#[tauri::command]
+fn is_store_package() -> bool {
+    is_running_in_msix_package()
 }
 
 #[cfg(target_os = "windows")]
@@ -602,6 +624,22 @@ fn take_pending_deep_link(state: State<'_, PendingDeepLink>) -> Option<String> {
 }
 
 async fn run_auto_update(app: AppHandle, silent_when_latest: bool) -> Result<String, String> {
+    if is_running_in_msix_package() {
+        if !silent_when_latest {
+            let _ = app.emit(
+                "update-status",
+                UpdateStatusPayload {
+                    status: "up-to-date".to_string(),
+                    version: String::new(),
+                    message: "As atualizações são gerenciadas automaticamente pela Microsoft Store."
+                        .to_string(),
+                    percent: 0,
+                },
+            );
+        }
+        return Ok("managed-by-store".to_string());
+    }
+
     let updater = app
         .updater()
         .map_err(|e| format!("Updater indisponível: {}", e))?;
@@ -763,6 +801,9 @@ fn stop_native_screen_capture(capture_state: State<'_, NativeCaptureState>) {
 
 #[cfg(target_os = "windows")]
 fn cleanup_legacy_open_speak_install() {
+    if is_running_in_msix_package() {
+        return;
+    }
     use std::os::windows::process::CommandExt;
     use std::path::PathBuf;
     use std::process::Command;
@@ -952,6 +993,7 @@ fn main() {
             set_global_shortcuts,
             get_system_telemetry,
             check_for_updates,
+            is_store_package,
             take_pending_deep_link,
             list_capture_sources,
             start_native_screen_capture,
@@ -968,10 +1010,15 @@ fn main() {
             let sep = PredefinedMenuItem::separator(app)?;
             let quit_item = MenuItem::with_id(app, "quit", "Sair do Ricardinho Speak", true, None::<&str>)?;
 
-            let menu = Menu::with_items(
-                app,
-                &[&show_item, &mute_item, &deafen_item, &update_item, &sep, &quit_item],
-            )?;
+            let store_mode = is_running_in_msix_package();
+            let menu = if store_mode {
+                Menu::with_items(app, &[&show_item, &mute_item, &deafen_item, &sep, &quit_item])?
+            } else {
+                Menu::with_items(
+                    app,
+                    &[&show_item, &mute_item, &deafen_item, &update_item, &sep, &quit_item],
+                )?
+            };
 
             let mut tray_builder = TrayIconBuilder::with_id("main-tray")
                 .menu(&menu)

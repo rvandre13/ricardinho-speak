@@ -678,6 +678,7 @@ const state = {
   resendTimer: null,
   resendCooldownSec: 0,
   miniProfileUserId: null,
+  isStorePackage: false,
   createdAt: null,
   storageType: 'json',
   serverOrigin: '',
@@ -1219,7 +1220,7 @@ function populateProfileModal() {
   el.inputCurrentPass.value = '';
   el.inputNewPass.value = '';
   if (el.inputNewPassConfirm) el.inputNewPassConfirm.value = '';
-  el.btnCheckUpdates.classList.toggle('hidden', !IS_TAURI);
+  el.btnCheckUpdates.classList.toggle('hidden', !IS_TAURI || Boolean(state.isStorePackage));
 }
 
 const COMMON_WEAK_PASSWORDS = new Set([
@@ -7427,7 +7428,7 @@ function initTauriBridge() {
   const tauriEvent = window.__TAURI__?.event;
   if (!tauriEvent?.listen) return;
   if (el.btnTopUpdate) {
-    el.btnTopUpdate.classList.remove('hidden');
+    el.btnTopUpdate.classList.toggle('hidden', Boolean(state.isStorePackage));
   }
   if (el.pttHintText) {
     el.pttHintText.textContent =
@@ -7635,9 +7636,20 @@ async function bootApp() {
   // Se o app desktop foi aberto via link openspeak://, processa o link direto
   const tauriCore = window.__TAURI__?.core;
   if (tauriCore?.invoke) {
-    setTimeout(() => {
-      triggerUpdateCheck(true);
-    }, 2500);
+    try {
+      state.isStorePackage = Boolean(await tauriCore.invoke('is_store_package'));
+    } catch {
+      state.isStorePackage = false;
+    }
+    if (state.isStorePackage) {
+      el.btnTopUpdate?.classList.add('hidden');
+      el.btnCheckUpdates?.classList.add('hidden');
+    } else {
+      el.btnTopUpdate?.classList.remove('hidden');
+      setTimeout(() => {
+        triggerUpdateCheck(true);
+      }, 2500);
+    }
     try {
       const pending = await tauriCore.invoke('take_pending_deep_link');
       if (typeof pending === 'string' && pending.toLowerCase().startsWith('openspeak://')) {
