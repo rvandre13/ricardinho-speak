@@ -55,11 +55,22 @@ export class TtsService {
 
     const promise = (async () => {
       const tts = new EdgeTTS();
-      await tts.synthesize(text, voice, {
-        rate,
-        pitch,
-        outputFormat: 'audio-24khz-48kbitrate-mono-mp3'
-      });
+      let timeoutId = null;
+      try {
+        await Promise.race([
+          tts.synthesize(text, voice, {
+            rate,
+            pitch,
+            outputFormat: 'audio-24khz-48kbitrate-mono-mp3'
+          }),
+          new Promise((_, reject) => {
+            timeoutId = setTimeout(() => reject(new Error('TTS_TIMEOUT')), 10000);
+            timeoutId.unref?.();
+          })
+        ]);
+      } finally {
+        if (timeoutId) clearTimeout(timeoutId);
+      }
       const buf = tts.toBuffer();
       if (buf && buf.length > 0) {
         this.cache.set(key, buf);

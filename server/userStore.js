@@ -177,6 +177,7 @@ export class UserStore {
     databaseUrl = '',
     filePath = null,
     sessionSecret = '',
+    sessionTtlMs = 1000 * 60 * 60 * 24 * 30,
     adminToken = '',
     inviteCode = '',
     bootstrapAdmin = null,
@@ -184,6 +185,7 @@ export class UserStore {
     strongPasswords = false
   } = {}) {
     this.strongPasswords = Boolean(strongPasswords);
+    this.sessionTtlMs = Math.max(100, Number(sessionTtlMs) || 1000 * 60 * 60 * 24 * 30);
     this.databaseUrl = typeof databaseUrl === 'string' ? databaseUrl.trim() : '';
     this.filePath = filePath;
     this.adminToken = typeof adminToken === 'string' ? adminToken.trim() : '';
@@ -218,6 +220,9 @@ export class UserStore {
         ssl: isLocalPg ? false : { rejectUnauthorized: false },
         max: 5,
         idleTimeoutMillis: 30000
+      });
+      this.pool.on('error', (err) => {
+        console.error('[UserStore] PostgreSQL pool error:', err?.message || err);
       });
 
       await this.pool.query(`
@@ -1068,7 +1073,10 @@ export class UserStore {
   }
 
   async persistMember(mem) {
-    const permsJson = mem.role === 'mod' ? JSON.stringify(sanitizeModPermissions(mem.permissions)) : null;
+    const permsJson =
+      mem.role && mem.role !== 'user' && mem.role !== 'admin' && mem.permissions
+        ? JSON.stringify(sanitizeModPermissions(mem.permissions))
+        : null;
     if (this.pool) {
       await this.pool.query(
         `INSERT INTO openspeak_server_members (server_id, username_lower, role, permissions, joined_at)
@@ -1156,11 +1164,22 @@ export class UserStore {
     }
   }
 
+  _passwordDigest(passwordHash) {
+    return crypto
+      .createHmac('sha256', this.sessionSecret)
+      .update(`pwd:${String(passwordHash || '')}`)
+      .digest('base64url')
+      .slice(0, 12);
+  }
+
   signSessionToken(usernameLower) {
+    const key = String(usernameLower || '').toLowerCase();
+    const acc = this.accounts.get(key);
     const payload = Buffer.from(
       JSON.stringify({
-        u: usernameLower,
-        exp: Date.now() + 1000 * 60 * 60 * 24 * 30 // 30 dias
+        u: key,
+        ph: acc ? this._passwordDigest(acc.passwordHash) : '',
+        exp: Date.now() + this.sessionTtlMs
       })
     ).toString('base64url');
 
@@ -1189,6 +1208,9 @@ export class UserStore {
       if (!data?.u || typeof data.exp !== 'number' || Date.now() > data.exp) return null;
       const account = this.accounts.get(String(data.u).toLowerCase());
       if (!account) return null;
+      if (data.ph && !safeEquals(String(data.ph), this._passwordDigest(account.passwordHash))) {
+        return null;
+      }
       return this.serializeAccount(account);
     } catch {
       return null;
@@ -1633,12 +1655,25 @@ export class UserStore {
       serverId,
       usernameLower: key,
       role: validRole,
-      permissions: validRole === 'mod' ? sanitizeModPermissions(permissions) : null,
+      permissions: validRole !== 'user' && validRole !== 'admin' && permissions ? sanitizeModPermissions(permissions) : null,
       joinedAt: Date.now()
     };
     this._setMemberLocal(serverId, key, mem);
     await this.persistMember(mem);
     return mem;
+  }
+
+  async promoteGlobalAdmin(username) {
+    const key = String(username || '').toLowerCase();
+    const acc = this.accounts.get(key);
+    if (!acc) return { ok: false, code: 'ACCOUNT_NOT_FOUND', error: 'Conta não encontrada.' };
+    acc.role = 'admin';
+    acc.permissions = null;
+    await this.persistAccount(key, acc);
+    if (this.servers.has(DEFAULT_SERVER_ID)) {
+      await this.addMemberToServer(DEFAULT_SERVER_ID, acc.username, 'admin', null);
+    }
+    return { ok: true, account: this.serializeAccount(acc) };
   }
 
   async joinServerByInvite(username, rawCode) {

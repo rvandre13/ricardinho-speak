@@ -1,5 +1,5 @@
-import { AudioEngine } from './audio.js?v=28';
-import { RtcManager } from './rtc.js?v=30';
+import { AudioEngine } from './audio.js?v=29';
+import { RtcManager } from './rtc.js?v=31';
 
 const PREFS_KEY = 'openspeak_prefs_v1';
 const AUDIO_MIGRATION_VERSION = 4;
@@ -12,10 +12,26 @@ const IS_TAURI = Boolean(
 );
 const CLIENT_TYPE = IS_TAURI ? 'desktop' : 'web';
 const CLIENT_INSTANCE_ID = (() => {
+  const genId = () => {
+    try {
+      if (window.crypto?.randomUUID) return window.crypto.randomUUID();
+    } catch {}
+    return `${CLIENT_TYPE}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  };
   try {
-    if (window.crypto?.randomUUID) return window.crypto.randomUUID();
-  } catch {}
-  return `${CLIENT_TYPE}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+    // No Desktop (Tauri single-instance já garante 1 processo por PC): persiste em localStorage
+    // para que fechar/reabrir ou reiniciar após update nunca gere falso conflito de sessão.
+    // No Navegador: persiste em sessionStorage (mantém em F5, mas gera ID distinto em cada nova aba/navegador).
+    const storage = IS_TAURI ? window.localStorage : window.sessionStorage;
+    const key = IS_TAURI ? 'openspeak_desktop_instance_id' : 'openspeak_tab_instance_id';
+    const existing = storage?.getItem(key);
+    if (existing && existing.length >= 8) return existing;
+    const created = genId();
+    storage?.setItem(key, created);
+    return created;
+  } catch {
+    return genId();
+  }
 })();
 
 function getDefaultServerOrigin() {
@@ -149,9 +165,15 @@ function loadPrefs() {
         localStorage.setItem(PREFS_KEY, JSON.stringify(merged));
       } catch {}
     }
+    // Remove senhas legadas salvas em texto puro no localStorage (agora usa apenas token HMAC de 30 dias)
+    let credsScrubbed = false;
+    if (merged.credentialsByServer && Object.keys(merged.credentialsByServer).length > 0) {
+      merged.credentialsByServer = {};
+      credsScrubbed = true;
+    }
     // Força sempre o servidor padrão (endereço oculto e unificado para todos os usuários)
     const defaultOrigin = getDefaultServerOrigin();
-    if (merged.serverUrl !== defaultOrigin) {
+    if (merged.serverUrl !== defaultOrigin || credsScrubbed) {
       merged.serverUrl = defaultOrigin;
       try {
         localStorage.setItem(PREFS_KEY, JSON.stringify(merged));
@@ -422,7 +444,6 @@ const el = {
   activeChannelName: document.getElementById('active-channel-name'),
   activeChannelDesc: document.getElementById('active-channel-desc'),
   activeChannelPeers: document.getElementById('active-channel-peers'),
-  btnCopyLink: document.getElementById('btn-copy-link'),
   chatPanel: document.querySelector('.chat-panel'),
   chatMessages: document.getElementById('chat-messages'),
   mediaUploadStatus: document.getElementById('media-upload-status'),
@@ -686,6 +707,10 @@ const state = {
   ws: null,
   connected: false,
   intentionalDisconnect: false,
+  autoLoginInProgress: false,
+  enteringSession: false,
+  startingScreenShare: false,
+  rememberLogin: true,
   sessionConflictActive: false,
   sessionClosedOverlayActive: false,
   pendingHelloPayload: null,
@@ -1900,12 +1925,46 @@ async function requestExitCurrentClient() {
   return false;
 }
 
+function closeAllOverlayModals(exceptId = null) {
+  document.querySelectorAll('.modal-backdrop').forEach((node) => {
+    if (node.id && node.id !== exceptId) {
+      closeModal(node.id);
+    }
+  });
+}
+
+function notifyServerDisconnect({ logout = false, useBeacon = false } = {}) {
+  const token = state.authToken;
+  const origin = state.serverOrigin || getDefaultServerOrigin();
+  if (!token || !origin) return Promise.resolve();
+  const payload = JSON.stringify({
+    token,
+    clientInstanceId: CLIENT_INSTANCE_ID,
+    logout: Boolean(logout)
+  });
+  const url = `${origin}/api/auth/disconnect`;
+  if (useBeacon && typeof navigator.sendBeacon === 'function') {
+    try {
+      const blob = new Blob([payload], { type: 'text/plain;charset=UTF-8' });
+      if (navigator.sendBeacon(url, blob)) return Promise.resolve();
+    } catch {}
+  }
+  return fetch(url, {
+    method: 'POST',
+    keepalive: true,
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`
+    },
+    body: payload
+  }).catch(() => {});
+}
+
 function showSessionClosedOverlay({ title, message, hint }) {
   state.sessionConflictActive = false;
   state.sessionClosedOverlayActive = true;
   state.intentionalDisconnect = true;
-  closeModal('modal-session-conflict');
-  closeModal('modal-connect');
+  closeAllOverlayModals('modal-session-closed');
   if (el.sessionClosedTitle) el.sessionClosedTitle.textContent = title || 'Sessão encerrada';
   if (el.sessionClosedMessage) {
     el.sessionClosedMessage.textContent =
@@ -1965,7 +2024,7 @@ function openSessionConflictModal(conflict) {
     el.btnConflictKeepOther.disabled = false;
   }
 
-  closeModal('modal-connect');
+  closeAllOverlayModals('modal-session-conflict');
   openModal('modal-session-conflict');
 }
 
@@ -2035,6 +2094,11 @@ function connectWebSocket() {
     }
 
     switch (msg.type) {
+      case 'session-probe': {
+        sendWs({ type: 'session-probe-ack', ts: msg.ts });
+        break;
+      }
+
       case 'session-conflict': {
         openSessionConflictModal(msg);
         break;
@@ -2087,6 +2151,7 @@ function connectWebSocket() {
         closeModal('modal-session-closed');
         state.connected = true;
         state.userId = msg.userId;
+        rtc.setSelfId(msg.userId);
         state.username = msg.username || state.username;
         state.nickname = msg.nickname || state.username;
         state.userTag = msg.tag || state.userTag || '';
@@ -2113,11 +2178,15 @@ function connectWebSocket() {
         rtc.setIceServers(msg.iceServers);
 
         if (state.serverOrigin && state.authToken) {
-          prefs.sessionsByServer[state.serverOrigin] = {
-            token: state.authToken,
-            username: state.username,
-            role: state.role
-          };
+          if (state.rememberLogin) {
+            prefs.sessionsByServer[state.serverOrigin] = {
+              token: state.authToken,
+              username: state.username,
+              role: state.role
+            };
+          } else {
+            delete prefs.sessionsByServer[state.serverOrigin];
+          }
           if (state.activeServerId) {
             prefs.lastServerByOrigin[state.serverOrigin] = state.activeServerId;
           } else {
@@ -2176,9 +2245,7 @@ function connectWebSocket() {
           sendWs({ type: 'auth-admin', token: state.sessionAdminToken });
         }
 
-        if (Array.isArray(msg.peers) && msg.peers.length > 0) {
-          await rtc.connectToPeers(msg.peers);
-        }
+        await rtc.connectToPeers(Array.isArray(msg.peers) ? msg.peers : []);
 
         if (msg.passwordRequiredChannel) {
           handleChannelClick(msg.passwordRequiredChannel);
@@ -2486,6 +2553,13 @@ function connectWebSocket() {
       }
 
       case 'password-changed': {
+        if (typeof msg.token === 'string' && msg.token) {
+          state.authToken = msg.token;
+          if (state.serverOrigin && prefs.sessionsByServer[state.serverOrigin]) {
+            prefs.sessionsByServer[state.serverOrigin].token = msg.token;
+            savePrefs(prefs);
+          }
+        }
         el.inputCurrentPass.value = '';
         el.inputNewPass.value = '';
         if (el.inputNewPassConfirm) el.inputNewPassConfirm.value = '';
@@ -2622,7 +2696,7 @@ function connectWebSocket() {
   };
 
   ws.onclose = (closeEvent) => {
-    if (state.ws && state.ws !== ws) return;
+    if (state.ws !== ws) return;
     stopPingLoop();
     stopScreenShare({ notifyServer: false, silent: true });
     stopWatchingScreen({ notifyServer: false, silent: true });
@@ -2667,6 +2741,8 @@ function connectWebSocket() {
       el.channelTree.replaceChildren();
       refreshSavedSessionBanner();
       if (!state.sessionClosedOverlayActive) {
+        closeAllOverlayModals('modal-connect');
+        exitRegisterVerifyStep();
         openModal('modal-connect');
       }
     } else {
@@ -2730,9 +2806,11 @@ document.addEventListener('visibilitychange', () => {
   if (
     !state.connected &&
     !state.intentionalDisconnect &&
+    !state.autoLoginInProgress &&
+    !state.enteringSession &&
     !state.sessionConflictActive &&
     !state.sessionClosedOverlayActive &&
-    prefs.nickname &&
+    Boolean(state.authToken) &&
     el.modalConnect.classList.contains('hidden')
   ) {
     connectWebSocket();
@@ -2766,19 +2844,48 @@ window.addEventListener('pointerdown', () => {
   }
 }, { passive: true });
 
+let deviceChangeTimer = null;
 if (navigator.mediaDevices && 'ondevicechange' in navigator.mediaDevices) {
   navigator.mediaDevices.addEventListener('devicechange', () => {
-    if (state.connected) {
-      setTimeout(() => audio.rebuildAudioContext().catch(() => {}), 500);
-    }
+    if (!state.connected) return;
+    if (!audio.micAvailable && rtc.peers.size === 0) return;
+    clearTimeout(deviceChangeTimer);
+    deviceChangeTimer = setTimeout(() => {
+      deviceChangeTimer = null;
+      if (state.connected && (audio.micAvailable || rtc.peers.size > 0)) {
+        audio.rebuildAudioContext().catch(() => {});
+      }
+    }, 600);
   });
 }
 
 window.addEventListener('online', () => {
-  if (!state.connected && !state.intentionalDisconnect && prefs.nickname && el.modalConnect.classList.contains('hidden')) {
+  if (
+    !state.connected &&
+    !state.intentionalDisconnect &&
+    !state.autoLoginInProgress &&
+    !state.enteringSession &&
+    !state.sessionConflictActive &&
+    !state.sessionClosedOverlayActive &&
+    Boolean(state.authToken) &&
+    el.modalConnect.classList.contains('hidden')
+  ) {
     connectWebSocket();
   }
 });
+
+// Garante encerramento limpo da sessão ao fechar/recarregar a aba do navegador
+if (!IS_TAURI) {
+  window.addEventListener('pagehide', () => {
+    if (state.ws && (state.ws.readyState === WebSocket.OPEN || state.ws.readyState === WebSocket.CONNECTING)) {
+      state.intentionalDisconnect = true;
+      notifyServerDisconnect({ useBeacon: true });
+      try {
+        state.ws.close(1000, 'Tab closed');
+      } catch {}
+    }
+  });
+}
 
 async function setupMicrophone(showBannerOnFail = true) {
   try {
@@ -2814,7 +2921,11 @@ async function populateAudioDevices() {
     opt.textContent = dev.label || `Microfone ${idx + 1}`;
     el.selectInputDevice.appendChild(opt);
   });
-  el.selectInputDevice.value = prefs.inputDeviceId || 'default';
+  const hasSavedInput =
+    !prefs.inputDeviceId ||
+    prefs.inputDeviceId === 'default' ||
+    inputs.some((d) => d.deviceId === prefs.inputDeviceId);
+  el.selectInputDevice.value = hasSavedInput ? prefs.inputDeviceId || 'default' : 'default';
 
   el.selectOutputDevice.replaceChildren();
   if (!supportsOutputSelection) {
@@ -2837,7 +2948,11 @@ async function populateAudioDevices() {
       opt.textContent = dev.label || `Saída de áudio ${idx + 1}`;
       el.selectOutputDevice.appendChild(opt);
     });
-    el.selectOutputDevice.value = prefs.outputDeviceId || 'default';
+    const hasSavedOutput =
+      !prefs.outputDeviceId ||
+      prefs.outputDeviceId === 'default' ||
+      outputs.some((d) => d.deviceId === prefs.outputDeviceId);
+    el.selectOutputDevice.value = hasSavedOutput ? prefs.outputDeviceId || 'default' : 'default';
   }
 }
 
@@ -4796,11 +4911,9 @@ function renderActiveChannelHeader() {
       el.activeChannelPeers.textContent = 'Fora de sala';
       el.chatInput.placeholder = 'Entre em uma sala à esquerda para enviar mensagens...';
     }
-    el.btnCopyLink?.classList.add('hidden');
     return;
   }
 
-  el.btnCopyLink?.classList.remove('hidden');
   const ch = findChannelById(state.currentChannelId);
   if (!ch) {
     const srvPrefix = state.voiceServerName ? ` (${state.voiceServerName})` : '';
@@ -4833,11 +4946,20 @@ function renderChatHistory(messages) {
   }
 }
 
+const MAX_CHAT_DOM_NODES = 200;
+
+function trimChatDom() {
+  while (el.chatMessages && el.chatMessages.childElementCount > MAX_CHAT_DOM_NODES) {
+    el.chatMessages.firstElementChild?.remove();
+  }
+}
+
 function appendSystemMessage(text) {
   const div = document.createElement('div');
   div.className = 'chat-system';
   div.textContent = `[${formatTime(Date.now())}] ${text}`;
   el.chatMessages.appendChild(div);
+  trimChatDom();
   el.chatMessages.scrollTop = el.chatMessages.scrollHeight;
 }
 
@@ -4983,6 +5105,7 @@ function appendChatMessage(message) {
   }
 
   el.chatMessages.appendChild(wrap);
+  trimChatDom();
   el.chatMessages.scrollTop = el.chatMessages.scrollHeight;
 }
 
@@ -5013,6 +5136,11 @@ function toggleMute() {
   if (audio.channelMuted) {
     audio.playCue('alert');
     showToast('Microfone bloqueado: esta é uma sala mutada.', true);
+    return;
+  }
+  if (audio.serverMuted) {
+    audio.playCue('alert');
+    showToast('Microfone mutado pelo administrador do servidor.', true);
     return;
   }
   const nextMuted = !audio.muted;
@@ -5198,6 +5326,7 @@ async function refreshNativeCaptureSources() {
     loading.textContent = 'Capturando prévia das telas e jogos abertos...';
     el.screenSourcesGrid.appendChild(loading);
   }
+  if (el.btnStartScreenSubmit) el.btnStartScreenSubmit.disabled = true;
   try {
     const list = await window.__TAURI__.core.invoke('list_capture_sources');
     state.nativeSources = Array.isArray(list) ? list : [];
@@ -5211,6 +5340,10 @@ async function refreshNativeCaptureSources() {
     console.warn('Falha ao listar fontes nativas:', err);
     state.nativeSources = [];
     renderNativeSourcesGrid();
+  } finally {
+    if (el.btnStartScreenSubmit && !state.startingScreenShare) {
+      el.btnStartScreenSubmit.disabled = false;
+    }
   }
 }
 
@@ -5268,6 +5401,9 @@ function syncScreenModalUi() {
 
 function openScreenShareModal(editMode = false) {
   state.screenModalEditMode = Boolean(editMode);
+  if (!editMode) {
+    state.selectedNativeSource = null;
+  }
   if (el.checkScreenAudio) {
     el.checkScreenAudio.checked = Boolean(state.screenHasAudio);
   }
@@ -5440,7 +5576,9 @@ async function startNativeDesktopScreenShare() {
   ctx2d.fillStyle = '#000';
   ctx2d.fillRect(0, 0, canvas.width, canvas.height);
 
-  const canvasStream = canvas.captureStream(preset.fps);
+  // Usa 60 FPS no canvas para permitir upgrade dinâmico de 15->30->60 FPS via botão "Qualidade"
+  // (o ritmo real dos quadros é controlado pelo Rust via cfg.fps).
+  const canvasStream = canvas.captureStream(60);
   const videoTrack = canvasStream.getVideoTracks()[0];
   if (!videoTrack) {
     showToast('Falha ao inicializar fluxo de vídeo.', true);
@@ -5562,6 +5700,17 @@ async function startNativeDesktopScreenShare() {
     return;
   }
 
+  if (!state.nativeCaptureActive || !state.connected || !state.currentChannelId) {
+    state.nativeCaptureActive = false;
+    window.__TAURI__.core.invoke('stop_native_screen_capture').catch(() => {});
+    videoTrack.stop();
+    if (screenAudioTrack) screenAudioTrack.stop();
+    if (screenAudioCtx) screenAudioCtx.close().catch(() => {});
+    state.nativeCaptureAudioCtx = null;
+    state.nativeCaptureCanvas = null;
+    return;
+  }
+
   const combinedStream = new MediaStream(
     screenAudioTrack ? [videoTrack, screenAudioTrack] : [videoTrack]
   );
@@ -5670,6 +5819,26 @@ async function startBrowserScreenShare() {
     } catch {}
   }
 
+  if (videoTrack.readyState === 'ended' || !state.connected || !state.currentChannelId) {
+    finalStream.getTracks().forEach((t) => {
+      try {
+        t.stop();
+      } catch {}
+    });
+    if (state.browserScreenAudioCtx) {
+      state.browserScreenAudioCtx.close().catch(() => {});
+      state.browserScreenAudioCtx = null;
+    }
+    if (state.browserRawAudioTrack) {
+      try {
+        state.browserRawAudioTrack.stop();
+      } catch {}
+      state.browserRawAudioTrack = null;
+    }
+    stopScreenAntiEchoDucking();
+    return;
+  }
+
   state.nativeCaptureActive = false;
   state.screenStream = finalStream;
   state.screenSharing = true;
@@ -5774,6 +5943,10 @@ function stopScreenShare({ notifyServer = true, silent = false } = {}) {
     state.screenStream = null;
   }
 
+  if (document.fullscreenElement === el.screenVideo) {
+    document.exitFullscreen().catch(() => {});
+  }
+
   if (wasSharing) {
     rtc.detachScreenFromAll();
     if (notifyServer && state.connected) {
@@ -5857,17 +6030,33 @@ el.btnRefreshSources?.addEventListener('click', () => {
 });
 
 el.btnFallbackBrowserPicker?.addEventListener('click', async () => {
-  await startBrowserScreenShare();
+  if (state.startingScreenShare) return;
+  state.startingScreenShare = true;
+  if (el.btnStartScreenSubmit) el.btnStartScreenSubmit.disabled = true;
+  try {
+    await startBrowserScreenShare();
+  } finally {
+    state.startingScreenShare = false;
+    if (el.btnStartScreenSubmit) el.btnStartScreenSubmit.disabled = false;
+  }
 });
 
 el.formScreenShare?.addEventListener('submit', async (e) => {
   e.preventDefault();
-  if (state.screenModalEditMode && state.screenSharing) {
-    await applyLiveQualityChange();
-  } else if (supportsNativeDesktopCapture()) {
-    await startNativeDesktopScreenShare();
-  } else {
-    await startBrowserScreenShare();
+  if (state.startingScreenShare) return;
+  state.startingScreenShare = true;
+  if (el.btnStartScreenSubmit) el.btnStartScreenSubmit.disabled = true;
+  try {
+    if (state.screenModalEditMode && state.screenSharing) {
+      await applyLiveQualityChange();
+    } else if (supportsNativeDesktopCapture()) {
+      await startNativeDesktopScreenShare();
+    } else {
+      await startBrowserScreenShare();
+    }
+  } finally {
+    state.startingScreenShare = false;
+    if (el.btnStartScreenSubmit) el.btnStartScreenSubmit.disabled = false;
   }
 });
 
@@ -5916,6 +6105,10 @@ function closeModal(id) {
       el.btnMicTest.classList.remove('btn-primary');
       el.btnMicTest.classList.add('btn-secondary');
     }
+  }
+  if (id === 'modal-screen-share') {
+    state.nativeSources = [];
+    el.screenSourcesGrid?.replaceChildren();
   }
 }
 
@@ -6158,33 +6351,52 @@ el.inputServerDbSearch?.addEventListener('input', () => {
 
 el.inputServerUrl.addEventListener('change', refreshSavedSessionBanner);
 
-async function enterWithSession(origin, token, username, role, nickname = '') {
-  const displayNick = nickname || username;
-  const resolvedOrigin = normalizeServerOrigin(origin || getDefaultServerOrigin());
-  prefs.serverUrl = resolvedOrigin;
-  prefs.nickname = displayNick;
-  prefs.sessionsByServer[resolvedOrigin] = { token, username, role };
-  savePrefs(prefs);
+async function enterWithSession(origin, token, username, role, nickname = '', rememberLogin = true) {
+  if (state.enteringSession) return;
+  state.enteringSession = true;
+  try {
+    const displayNick = nickname || username;
+    const resolvedOrigin = normalizeServerOrigin(origin || getDefaultServerOrigin());
+    state.rememberLogin = Boolean(rememberLogin);
+    prefs.serverUrl = resolvedOrigin;
+    prefs.nickname = displayNick;
+    if (state.rememberLogin) {
+      prefs.sessionsByServer[resolvedOrigin] = { token, username, role };
+    } else {
+      delete prefs.sessionsByServer[resolvedOrigin];
+    }
+    savePrefs(prefs);
 
-  state.serverOrigin = resolvedOrigin;
-  audio.setNotificationConfig({ serverOrigin: resolvedOrigin });
-  state.authToken = token;
-  state.username = username;
-  state.nickname = displayNick;
-  state.role = role || 'user';
-  state.pendingEnableMic = Boolean(el.checkEnableMic?.checked);
-  el.selfNickname.textContent = displayNick;
-  closeModal('modal-connect');
-  closeModal('modal-session-closed');
+    state.serverOrigin = resolvedOrigin;
+    audio.setNotificationConfig({ serverOrigin: resolvedOrigin });
+    state.authToken = token;
+    state.username = username;
+    state.nickname = displayNick;
+    state.role = role || 'user';
+    state.pendingEnableMic = Boolean(el.checkEnableMic?.checked);
+    el.selfNickname.textContent = displayNick;
+    closeModal('modal-connect');
+    closeModal('modal-session-closed');
 
-  await audio.ensureContext();
+    await audio.ensureContext();
 
-  if (state.ws) {
-    state.intentionalDisconnect = false;
-    state.currentChannelId = null;
-    state.ws.close();
+    if (state.ws) {
+      const prevWs = state.ws;
+      state.ws = null;
+      stopPingLoop();
+      stopScreenShare({ notifyServer: false, silent: true });
+      stopWatchingScreen({ notifyServer: false, silent: true });
+      rtc.closeAll();
+      state.intentionalDisconnect = false;
+      state.currentChannelId = null;
+      try {
+        prevWs.close(1000, 'Reconnecting');
+      } catch {}
+    }
+    connectWebSocket();
+  } finally {
+    state.enteringSession = false;
   }
-  connectWebSocket();
 }
 
 el.btnConflictUseHere?.addEventListener('click', () => {
@@ -6268,13 +6480,17 @@ el.btnSessionClosedExit?.addEventListener('click', async () => {
 });
 
 el.btnQuickConnect.addEventListener('click', async () => {
+  if (state.enteringSession) return;
   try {
     const origin = normalizeServerOrigin(el.inputServerUrl.value);
     const saved = prefs.sessionsByServer?.[origin];
     if (!saved?.token) return;
-    await enterWithSession(origin, saved.token, saved.username, saved.role);
+    el.btnQuickConnect.disabled = true;
+    await enterWithSession(origin, saved.token, saved.username, saved.role, '', true);
   } catch {
     showToast('Endereço de servidor inválido.', true);
+  } finally {
+    el.btnQuickConnect.disabled = false;
   }
 });
 
@@ -6385,11 +6601,7 @@ el.formConnect.addEventListener('submit', async (e) => {
       return;
     }
 
-    if (el.checkRememberLogin?.checked) {
-      prefs.credentialsByServer[origin] = { username: data.user.username, password };
-    } else {
-      delete prefs.credentialsByServer[origin];
-    }
+    const rememberLogin = Boolean(el.checkRememberLogin?.checked);
     el.inputPassword.value = '';
     if (el.inputPasswordConfirm) el.inputPasswordConfirm.value = '';
     el.inputRegisterAdminToken.value = '';
@@ -6397,7 +6609,7 @@ el.formConnect.addEventListener('submit', async (e) => {
     if (isRegister && data.user.tag) {
       showToast(`Conta criada! Seu perfil é ${data.user.nickname}#${data.user.tag}`);
     }
-    await enterWithSession(origin, data.token, data.user.username, data.user.role, data.user.nickname);
+    await enterWithSession(origin, data.token, data.user.username, data.user.role, data.user.nickname, rememberLogin);
   } catch {
     el.authError.textContent = 'Não foi possível conectar ao servidor informado.';
     el.authError.classList.remove('hidden');
@@ -6471,14 +6683,6 @@ el.formVerifyEmail?.addEventListener('submit', async (e) => {
       return;
     }
 
-    if (pending.rememberLogin) {
-      prefs.credentialsByServer[pending.origin] = {
-        username: data.user.username,
-        password: pending.password
-      };
-    } else {
-      delete prefs.credentialsByServer[pending.origin];
-    }
     el.inputPassword.value = '';
     if (el.inputPasswordConfirm) el.inputPasswordConfirm.value = '';
     el.inputRegisterAdminToken.value = '';
@@ -6489,7 +6693,14 @@ el.formVerifyEmail?.addEventListener('submit', async (e) => {
         ? `Conta criada! Seu perfil é ${data.user.nickname}#${data.user.tag}`
         : 'Conta criada com sucesso!'
     );
-    await enterWithSession(pending.origin, data.token, data.user.username, data.user.role, data.user.nickname);
+    await enterWithSession(
+      pending.origin,
+      data.token,
+      data.user.username,
+      data.user.role,
+      data.user.nickname,
+      Boolean(pending.rememberLogin)
+    );
   } catch {
     el.verifyError.textContent = 'Erro de conexão ao verificar o código.';
     el.verifyError.classList.remove('hidden');
@@ -6691,6 +6902,9 @@ el.btnTopUpdate.addEventListener('click', () => triggerUpdateCheck(false));
 
 el.btnLogout.addEventListener('click', () => {
   closeModal('modal-profile');
+  stopScreenShare({ notifyServer: true, silent: true });
+  stopWatchingScreen({ notifyServer: true, silent: true });
+  notifyServerDisconnect({ logout: true });
   if (state.serverOrigin) {
     delete prefs.sessionsByServer[state.serverOrigin];
     delete prefs.credentialsByServer[state.serverOrigin];
@@ -6702,15 +6916,28 @@ el.btnLogout.addEventListener('click', () => {
   state.userTag = '';
   state.userEmail = '';
   state.role = 'user';
+  state.roleName = 'Usuário';
+  state.roleColor = '';
+  state.isGlobalAdmin = false;
+  state.permissions = {};
+  state.serverRoles = [];
+  state.accounts = [];
+  state.bans = [];
+  state.allServers = [];
+  state.sessionAdminToken = '';
+  state.pendingHelloPayload = null;
+  state.pendingEnableMic = false;
   closeUserMiniProfile();
   state.intentionalDisconnect = true;
   audio.playCue('leave');
+  audio.stopRawMic();
   rtc.closeAll();
   if (state.ws) {
-    state.ws.close();
+    state.ws.close(1000, 'Logout');
   } else {
     syncAdminButton();
     refreshSavedSessionBanner();
+    exitRegisterVerifyStep();
     openModal('modal-connect');
   }
   showToast('Você saiu da sua conta.');
@@ -6789,10 +7016,15 @@ el.btnGoAfkSettings?.addEventListener('click', () => {
 });
 
 el.btnDisconnect.addEventListener('click', () => {
+  stopScreenShare({ notifyServer: true, silent: true });
+  stopWatchingScreen({ notifyServer: true, silent: true });
+  notifyServerDisconnect();
   state.intentionalDisconnect = true;
+  state.pendingEnableMic = false;
   audio.notify('disconnect');
+  audio.stopRawMic();
   rtc.closeAll();
-  if (state.ws) state.ws.close();
+  if (state.ws) state.ws.close(1000, 'User disconnected');
 });
 
 function openNewChannelModal(preselectedCategoryId = '') {
@@ -7136,22 +7368,23 @@ async function uploadAndSendMedia(file) {
   } finally {
     state.uploadingMedia = false;
     if (el.mediaUploadStatus) el.mediaUploadStatus.classList.add('hidden');
-    if (el.btnAttachMedia) el.btnAttachMedia.disabled = !state.connected;
+    if (el.btnAttachMedia) el.btnAttachMedia.disabled = !(state.connected && Boolean(state.currentChannelId));
     if (el.inputMediaFile) el.inputMediaFile.value = '';
   }
 }
 
 el.btnAttachMedia?.addEventListener('click', () => {
-  if (!state.connected || state.uploadingMedia) return;
+  if (!state.connected || !state.currentChannelId || state.uploadingMedia) return;
   el.inputMediaFile?.click();
 });
 
 el.inputMediaFile?.addEventListener('change', () => {
   const file = el.inputMediaFile.files?.[0];
-  if (file) uploadAndSendMedia(file);
+  if (file && state.connected && state.currentChannelId) uploadAndSendMedia(file);
 });
 
 el.chatInput?.addEventListener('paste', (e) => {
+  if (!state.connected || !state.currentChannelId) return;
   const items = e.clipboardData?.items;
   if (!items) return;
   for (const item of items) {
@@ -7167,7 +7400,7 @@ el.chatInput?.addEventListener('paste', (e) => {
 });
 
 el.chatPanel?.addEventListener('dragover', (e) => {
-  if (!state.connected || state.draggingUser) return;
+  if (!state.connected || !state.currentChannelId || state.draggingUser) return;
   if (e.dataTransfer?.types && Array.from(e.dataTransfer.types).includes('Files')) {
     e.preventDefault();
     el.chatPanel.classList.add('drop-file-active');
@@ -7182,7 +7415,7 @@ el.chatPanel?.addEventListener('dragleave', (e) => {
 
 el.chatPanel?.addEventListener('drop', (e) => {
   el.chatPanel.classList.remove('drop-file-active');
-  if (!state.connected || state.draggingUser) return;
+  if (!state.connected || !state.currentChannelId || state.draggingUser) return;
   const file = e.dataTransfer?.files?.[0];
   if (file) {
     e.preventDefault();
@@ -7199,20 +7432,9 @@ el.modalMediaViewer?.addEventListener('click', (e) => {
 el.chatForm.addEventListener('submit', (e) => {
   e.preventDefault();
   const text = el.chatInput.value.trim();
-  if (!text || !state.connected) return;
+  if (!text || !state.connected || !state.currentChannelId) return;
   sendWs({ type: 'chat', text });
   el.chatInput.value = '';
-});
-
-el.btnCopyLink?.addEventListener('click', async () => {
-  const shareUrl = getChannelShareUrl(state.currentChannelId);
-  const ch = findChannelById(state.currentChannelId);
-  try {
-    await navigator.clipboard.writeText(shareUrl);
-    showToast(`Link de #${ch ? ch.name : 'Ricardinho Speak'} copiado!`);
-  } catch {
-    showToast(shareUrl);
-  }
 });
 
 // Configurações de Áudio
@@ -7309,8 +7531,8 @@ el.selectInputDevice.addEventListener('change', async () => {
   audio.inputDeviceId = prefs.inputDeviceId;
   savePrefs(prefs);
   if (audio.micAvailable) {
-    await setupMicrophone(true);
-    showToast('Microfone atualizado.');
+    const ok = await setupMicrophone(true);
+    if (ok) showToast('Microfone atualizado.');
   }
 });
 
@@ -7727,19 +7949,32 @@ function initTauriBridge() {
       handleDeepLinkUrl(event.payload);
     }
   });
+  tauriEvent.listen('native-capture-ended', () => {
+    if (state.nativeCaptureActive || state.screenSharing) {
+      stopScreenShare({ notifyServer: true, silent: true });
+      showToast('A janela compartilhada foi fechada. Transmissão encerrada.');
+    }
+  });
   tauriEvent.listen('app-closing', () => {
     state.intentionalDisconnect = true;
-    stopScreenShare({ notifyServer: false, silent: true });
-    stopWatchingScreen({ notifyServer: false, silent: true });
-    if (state.currentChannelId) {
-      sendWs({ type: 'leave-channel' });
-    }
-    rtc.closeAll();
-    if (state.ws) {
+    // Fecha WebSocket PRIMEIRO (antes de qualquer teardown pesado) e envia aviso HTTP keepalive
+    // para que o servidor encerre a sessão imediatamente sem deixar socket zumbi.
+    const activeWs = state.ws;
+    state.ws = null;
+    if (activeWs) {
       try {
-        state.ws.close(1000, 'App closed');
+        activeWs.close(1000, 'App closed');
       } catch {}
     }
+    const disconnectPromise = notifyServerDisconnect();
+    stopPingLoop();
+    stopScreenShare({ notifyServer: false, silent: true });
+    stopWatchingScreen({ notifyServer: false, silent: true });
+    audio.stopRawMic();
+    rtc.closeAll();
+    Promise.race([disconnectPromise, new Promise((r) => setTimeout(r, 350))]).finally(() => {
+      window.__TAURI__?.core?.invoke('confirm_exit').catch(() => {});
+    });
   });
   syncTauriGlobalShortcuts();
 }
@@ -7780,8 +8015,16 @@ async function handleDeepLinkUrl(rawUrl) {
       }
 
       if (state.ws) {
+        const prevWs = state.ws;
+        state.ws = null;
+        stopPingLoop();
+        stopScreenShare({ notifyServer: false, silent: true });
+        stopWatchingScreen({ notifyServer: false, silent: true });
+        rtc.closeAll();
         state.intentionalDisconnect = true;
-        state.ws.close();
+        try {
+          prevWs.close(1000, 'Deep link switch');
+        } catch {}
       }
       await tryAutoLogin(targetOrigin);
     } else if (inviteParam && state.connected) {
@@ -7814,34 +8057,35 @@ async function fetchWithWakeRetry(url, options = {}, maxAttempts = 4) {
 }
 
 async function tryAutoLogin(explicitOrigin = null) {
-  let origin;
+  if (state.autoLoginInProgress) return;
+  state.autoLoginInProgress = true;
   try {
-    origin = explicitOrigin || normalizeServerOrigin(el.inputServerUrl.value);
-  } catch {
-    openModal('modal-connect');
-    return;
-  }
+    let origin;
+    try {
+      origin = explicitOrigin || normalizeServerOrigin(getDefaultServerOrigin());
+    } catch {
+      openModal('modal-connect');
+      return;
+    }
 
-  const savedSession = prefs.sessionsByServer?.[origin];
-  const savedCreds = prefs.credentialsByServer?.[origin];
+    const savedSession = prefs.sessionsByServer?.[origin];
 
-  if (!savedSession?.token && !savedCreds?.username) {
-    refreshSavedSessionBanner();
-    openModal('modal-connect');
-    return;
-  }
+    if (!savedSession?.token) {
+      refreshSavedSessionBanner();
+      openModal('modal-connect');
+      return;
+    }
 
-  setConnectionUi('connecting', 'Entrando...');
+    setConnectionUi('connecting', 'Entrando...');
 
-  // 1. Tenta entrar com o token de sessão salvo (com retry para acordar o Render Free)
-  if (savedSession?.token) {
+    // Valida o token HMAC de 30 dias salvo (com retry para acordar o Render Free)
     const res = await fetchWithWakeRetry(`${origin}/api/auth/me`, {
       headers: { Authorization: `Bearer ${savedSession.token}` }
     });
     if (res && res.ok) {
       const data = await res.json().catch(() => ({}));
       if (data.ok && data.user) {
-        await enterWithSession(origin, savedSession.token, data.user.username, data.user.role, data.user.nickname);
+        await enterWithSession(origin, savedSession.token, data.user.username, data.user.role, data.user.nickname, true);
         return;
       }
     }
@@ -7849,31 +8093,13 @@ async function tryAutoLogin(explicitOrigin = null) {
       delete prefs.sessionsByServer[origin];
       savePrefs(prefs);
     }
-  }
 
-  // 2. Se o token expirou ou reiniciou, refaz login silencioso usando as credenciais salvas localmente
-  if (savedCreds?.username && savedCreds?.password) {
-    const res = await fetchWithWakeRetry(`${origin}/api/auth/login`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ username: savedCreds.username, password: savedCreds.password })
-    });
-    if (res && res.ok) {
-      const data = await res.json().catch(() => ({}));
-      if (data.ok && data.token && data.user) {
-        await enterWithSession(origin, data.token, data.user.username, data.user.role, data.user.nickname);
-        return;
-      }
-    }
-    if (res && res.status === 401) {
-      delete prefs.credentialsByServer[origin];
-      savePrefs(prefs);
-    }
+    setConnectionUi('offline', 'Offline');
+    refreshSavedSessionBanner();
+    openModal('modal-connect');
+  } finally {
+    state.autoLoginInProgress = false;
   }
-
-  setConnectionUi('offline', 'Offline');
-  refreshSavedSessionBanner();
-  openModal('modal-connect');
 }
 
 async function bootApp() {

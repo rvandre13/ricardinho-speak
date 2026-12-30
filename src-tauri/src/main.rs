@@ -707,6 +707,11 @@ async fn run_auto_update(app: AppHandle, silent_when_latest: bool) -> Result<Str
                 },
             );
 
+            if let Some(cap) = app.try_state::<NativeCaptureState>() {
+                cap.stop_active();
+            }
+            let _ = app.emit("app-closing", ());
+            std::thread::sleep(Duration::from_millis(250));
             app.restart();
         }
         Ok(None) => {
@@ -759,6 +764,7 @@ async fn list_capture_sources() -> Result<Vec<CaptureSourceInfo>, String> {
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 fn start_native_screen_capture(
+    app: AppHandle,
     capture_state: State<'_, NativeCaptureState>,
     kind: String,
     source_id: u32,
@@ -771,6 +777,7 @@ fn start_native_screen_capture(
     on_audio: Channel<InvokeResponseBody>,
 ) -> Result<CaptureStartResult, String> {
     native_capture::start_capture_session(
+        app,
         &capture_state,
         kind,
         source_id,
@@ -952,13 +959,14 @@ fn graceful_exit(app: &AppHandle) {
     if let Some(cap) = app.try_state::<NativeCaptureState>() {
         cap.stop_active();
     }
+    let app_handle = app.clone();
+    // Emite ANTES de ocultar a janela para evitar throttling do WebView2 durante o envio do fechamento de sessão
+    let _ = app_handle.emit("app-closing", ());
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.hide();
     }
-    let app_handle = app.clone();
-    let _ = app_handle.emit("app-closing", ());
     std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(120));
+        std::thread::sleep(Duration::from_millis(450));
         app_handle.exit(0);
     });
 }
@@ -966,6 +974,11 @@ fn graceful_exit(app: &AppHandle) {
 #[tauri::command]
 fn exit_app(app: AppHandle) {
     graceful_exit(&app);
+}
+
+#[tauri::command]
+fn confirm_exit(app: AppHandle) {
+    app.exit(0);
 }
 
 fn main() {
@@ -1000,6 +1013,7 @@ fn main() {
             check_for_updates,
             is_store_package,
             exit_app,
+            confirm_exit,
             take_pending_deep_link,
             list_capture_sources,
             start_native_screen_capture,

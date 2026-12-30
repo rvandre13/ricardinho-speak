@@ -218,6 +218,19 @@ export class RtcManager {
     this.peers = new Map(); // peerId -> { pc, iceQueue, remoteStream, remoteScreenStream, screenSenders, ... }
     this.statsTimer = null;
     this.activeVideoBitrate = null;
+    this.selfId = '';
+    this.connectEpoch = 0;
+  }
+
+  setSelfId(userId) {
+    this.selfId = String(userId || '');
+  }
+
+  isPoliteFor(peerId) {
+    if (this.selfId && peerId) {
+      return this.selfId < String(peerId);
+    }
+    return !this.peers.get(peerId)?.isInitiator;
   }
 
   setIceServers(iceServers) {
@@ -244,6 +257,8 @@ export class RtcManager {
       screenSenders: [],
       negotiating: false,
       pendingNegotiate: false,
+      pendingIceRestart: false,
+      ignoreOffer: false,
       state: 'connecting',
       rttMs: null,
       relayed: false,
@@ -360,6 +375,7 @@ export class RtcManager {
       if (!entry.pc || entry.pc.connectionState === 'closed') continue;
       try {
         const stats = await entry.pc.getStats();
+        if (!this.peers.has(peerId) || this.peers.get(peerId) !== entry) continue;
         let activePair = null;
 
         stats.forEach((report) => {
@@ -426,39 +442,23 @@ export class RtcManager {
       const st = current.pc.connectionState || current.pc.iceConnectionState;
       if (st === 'connected' || st === 'completed') return;
       current.restartAttempts++;
-      try {
-        const offer = await current.pc.createOffer({
-          iceRestart: true,
-          offerToReceiveAudio: true
-        });
-        const tuned = { type: offer.type, sdp: optimizeSdp(offer.sdp, this.activeVideoBitrate) };
-        await current.pc.setLocalDescription(tuned);
-        this.sendSignal(peerId, { kind: 'offer', sdp: current.pc.localDescription });
-      } catch (err) {
-        console.warn(`Falha no ICE restart com ${peerId}:`, err);
-      }
+      await this.negotiatePeer(peerId, { iceRestart: true, offerToReceiveAudio: true });
     }, stagger);
   }
 
   async connectToPeers(peerIds) {
     this.closeAll();
-    for (const peerId of peerIds) {
-      await this.initiateOffer(peerId);
+    const epoch = this.connectEpoch;
+    for (const peerId of peerIds || []) {
+      if (this.connectEpoch !== epoch) return;
+      await this.initiateOffer(peerId, epoch);
     }
   }
 
-  async initiateOffer(peerId) {
-    const entry = this.createPeerConnection(peerId, true);
-    try {
-      const offer = await entry.pc.createOffer({
-        offerToReceiveAudio: true
-      });
-      const tuned = { type: offer.type, sdp: optimizeSdp(offer.sdp, this.activeVideoBitrate) };
-      await entry.pc.setLocalDescription(tuned);
-      this.sendSignal(peerId, { kind: 'offer', sdp: entry.pc.localDescription });
-    } catch (err) {
-      console.error(`Erro ao criar oferta WebRTC para ${peerId}:`, err);
-    }
+  async initiateOffer(peerId, epoch = this.connectEpoch) {
+    if (this.connectEpoch !== epoch) return;
+    this.createPeerConnection(peerId, true);
+    await this.negotiatePeer(peerId, { offerToReceiveAudio: true, expectedEpoch: epoch });
   }
 
   async handleSignal(fromId, data) {
@@ -467,21 +467,34 @@ export class RtcManager {
     try {
       if (data.kind === 'offer') {
         const entry = this.peers.get(fromId) || this.createPeerConnection(fromId);
+        const polite = this.isPoliteFor(fromId);
+        const offerCollision = entry.negotiating || entry.pc.signalingState !== 'stable';
+        entry.ignoreOffer = !polite && offerCollision;
+        if (entry.ignoreOffer) {
+          return;
+        }
+        if (offerCollision && entry.pc.signalingState === 'have-local-offer') {
+          await entry.pc.setLocalDescription({ type: 'rollback' });
+        }
         await entry.pc.setRemoteDescription(new RTCSessionDescription(data.sdp));
+        if (this.peers.get(fromId) !== entry) return;
         await this.flushIceQueue(entry);
 
         const answer = await entry.pc.createAnswer();
+        if (this.peers.get(fromId) !== entry) return;
         const tuned = { type: answer.type, sdp: optimizeSdp(answer.sdp, this.activeVideoBitrate) };
         await entry.pc.setLocalDescription(tuned);
         this.sendSignal(fromId, { kind: 'answer', sdp: entry.pc.localDescription });
       } else if (data.kind === 'answer') {
         const entry = this.peers.get(fromId);
-        if (!entry) return;
+        if (!entry || entry.pc.signalingState !== 'have-local-offer') return;
+        entry.ignoreOffer = false;
         await entry.pc.setRemoteDescription(new RTCSessionDescription(data.sdp));
+        if (this.peers.get(fromId) !== entry) return;
         await this.flushIceQueue(entry);
       } else if (data.kind === 'ice') {
         const entry = this.peers.get(fromId);
-        if (!entry || !data.candidate) return;
+        if (!entry || !data.candidate || entry.ignoreOffer) return;
         if (entry.pc.remoteDescription) {
           await entry.pc.addIceCandidate(new RTCIceCandidate(data.candidate));
         } else {
@@ -518,44 +531,20 @@ export class RtcManager {
         if (audioTransceiver && audioTransceiver.direction === 'recvonly') {
           audioTransceiver.direction = 'sendrecv';
           await audioSender.replaceTrack(audioTrack);
-          try {
-            const offer = await entry.pc.createOffer({ offerToReceiveAudio: true });
-            const tuned = { type: offer.type, sdp: optimizeSdp(offer.sdp, this.activeVideoBitrate) };
-            await entry.pc.setLocalDescription(tuned);
-            this.sendSignal(peerId, { kind: 'offer', sdp: entry.pc.localDescription });
-          } catch (err) {
-            console.error(`Erro ao renegociar microfone com ${peerId}:`, err);
-          }
+          await this.negotiatePeer(peerId, { offerToReceiveAudio: true });
         } else {
           await audioSender.replaceTrack(audioTrack);
         }
       } else {
         entry.pc.addTrack(audioTrack, localStream);
-        try {
-          const offer = await entry.pc.createOffer({ offerToReceiveAudio: true });
-          const tuned = { type: offer.type, sdp: optimizeSdp(offer.sdp, this.activeVideoBitrate) };
-          await entry.pc.setLocalDescription(tuned);
-          this.sendSignal(peerId, { kind: 'offer', sdp: entry.pc.localDescription });
-        } catch (err) {
-          console.error(`Erro ao renegociar microfone com ${peerId}:`, err);
-        }
+        await this.negotiatePeer(peerId, { offerToReceiveAudio: true });
       }
     }
   }
 
   async renegotiateAll() {
-    for (const [peerId, entry] of this.peers.entries()) {
-      try {
-        const offer = await entry.pc.createOffer({
-          iceRestart: true,
-          offerToReceiveAudio: true
-        });
-        const tuned = { type: offer.type, sdp: optimizeSdp(offer.sdp, this.activeVideoBitrate) };
-        await entry.pc.setLocalDescription(tuned);
-        this.sendSignal(peerId, { kind: 'offer', sdp: entry.pc.localDescription });
-      } catch (err) {
-        console.warn(`Erro ao renegociar peer ${peerId}:`, err);
-      }
+    for (const peerId of Array.from(this.peers.keys())) {
+      await this.negotiatePeer(peerId, { iceRestart: true, offerToReceiveAudio: true });
     }
   }
 
@@ -583,26 +572,36 @@ export class RtcManager {
     }
   }
 
-  async negotiatePeer(peerId) {
+  async negotiatePeer(peerId, { iceRestart = false, offerToReceiveAudio = false, expectedEpoch = null } = {}) {
     const entry = this.peers.get(peerId);
     if (!entry || !entry.pc || entry.pc.connectionState === 'closed') return;
+    if (expectedEpoch !== null && this.connectEpoch !== expectedEpoch) return;
     if (entry.negotiating) {
       entry.pendingNegotiate = true;
+      if (iceRestart) entry.pendingIceRestart = true;
       return;
     }
     entry.negotiating = true;
     try {
-      const offer = await entry.pc.createOffer();
+      const opts = {};
+      if (iceRestart) opts.iceRestart = true;
+      if (offerToReceiveAudio) opts.offerToReceiveAudio = true;
+      const offer = await entry.pc.createOffer(opts);
+      if (this.peers.get(peerId) !== entry) return;
+      if (expectedEpoch !== null && this.connectEpoch !== expectedEpoch) return;
       const tuned = { type: offer.type, sdp: optimizeSdp(offer.sdp, this.activeVideoBitrate) };
       await entry.pc.setLocalDescription(tuned);
+      if (this.peers.get(peerId) !== entry) return;
       this.sendSignal(peerId, { kind: 'offer', sdp: entry.pc.localDescription });
     } catch (err) {
-      console.warn(`Erro ao renegociar live com ${peerId}:`, err);
+      console.warn(`Erro ao renegociar com ${peerId}:`, err);
     } finally {
       entry.negotiating = false;
-      if (entry.pendingNegotiate) {
+      if (entry.pendingNegotiate && this.peers.get(peerId) === entry) {
+        const retryIce = entry.pendingIceRestart;
         entry.pendingNegotiate = false;
-        this.negotiatePeer(peerId);
+        entry.pendingIceRestart = false;
+        this.negotiatePeer(peerId, { iceRestart: retryIce, offerToReceiveAudio });
       }
     }
   }
@@ -653,6 +652,7 @@ export class RtcManager {
   }
 
   async detachScreenFromAll() {
+    this.activeVideoBitrate = null;
     const tasks = [];
     for (const [peerId, entry] of this.peers.entries()) {
       if (entry.screenSenders && entry.screenSenders.length > 0) {
@@ -708,6 +708,8 @@ export class RtcManager {
   }
 
   closeAll() {
+    this.connectEpoch++;
+    this.activeVideoBitrate = null;
     if (this.statsTimer) {
       clearInterval(this.statsTimer);
       this.statsTimer = null;

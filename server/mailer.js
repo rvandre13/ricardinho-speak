@@ -30,6 +30,7 @@ export function createMailer(env = process.env) {
     if (provider === 'brevo') {
       const res = await fetch('https://api.brevo.com/v3/smtp/email', {
         method: 'POST',
+        signal: AbortSignal.timeout(10000),
         headers: {
           'api-key': brevoKey,
           'Content-Type': 'application/json',
@@ -53,6 +54,7 @@ export function createMailer(env = process.env) {
     if (provider === 'resend') {
       const res = await fetch('https://api.resend.com/emails', {
         method: 'POST',
+        signal: AbortSignal.timeout(10000),
         headers: {
           Authorization: `Bearer ${resendKey}`,
           'Content-Type': 'application/json'

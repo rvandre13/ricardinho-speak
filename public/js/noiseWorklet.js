@@ -177,7 +177,10 @@ class OpenSpeakDenoiserProcessor extends AudioWorkletProcessor {
 
     // 1. RNNoise Neural Denoiser em sinal limpo (sem clipping prévio)
     if (this.aiEnabled && this.wasmReady) {
-      const inView = new Float32Array(this.wasmMemory.buffer, this.inPtr, FRAME_SIZE);
+      if (!this.inView || this.inView.buffer !== this.wasmMemory.buffer) {
+        this.inView = new Float32Array(this.wasmMemory.buffer, this.inPtr, FRAME_SIZE);
+      }
+      const inView = this.inView;
       for (let i = 0; i < FRAME_SIZE; i++) {
         // Clamping seguro para faixa PCM 16-bit esperada pelo RNNoise
         const clamped = frame[i] > 1 ? 1 : frame[i] < -1 ? -1 : frame[i];
@@ -186,8 +189,11 @@ class OpenSpeakDenoiserProcessor extends AudioWorkletProcessor {
 
       vadProb = this.wasmExports.j(this.rnnoiseState, this.outPtr, this.inPtr);
 
-      // Recria view caso a memória WASM tenha crescido
-      const outView = new Float32Array(this.wasmMemory.buffer, this.outPtr, FRAME_SIZE);
+      // Reutiliza view e recria apenas se a memória WASM crescer
+      if (!this.outView || this.outView.buffer !== this.wasmMemory.buffer) {
+        this.outView = new Float32Array(this.wasmMemory.buffer, this.outPtr, FRAME_SIZE);
+      }
+      const outView = this.outView;
       for (let i = 0; i < FRAME_SIZE; i++) {
         const s = outView[i] * INV_PCM_SCALE;
         frame[i] = s > 1 ? 1 : s < -1 ? -1 : s;

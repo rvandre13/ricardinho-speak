@@ -17,13 +17,24 @@ jobs:
     timeout-minutes: 2
     steps:
       - name: Ping Ricardinho Speak Health Endpoint
+        env:
+          HEALTHCHECK_URL: ${{ vars.HEALTHCHECK_URL || 'https://ricardinho-speak.onrender.com/api/health' }}
         run: |
-          echo "Pingando https://ricardinho-speak.onrender.com/api/health em $(date -u '+%Y-%m-%d %H:%M:%S UTC')..."
-          HTTP_CODE=$(curl -sS -o /tmp/health.json -w "%{http_code}" --max-time 45 --retry 2 --retry-delay 5 https://ricardinho-speak.onrender.com/api/health)
+          echo "Pingando ${HEALTHCHECK_URL} em $(date -u '+%Y-%m-%d %H:%M:%S UTC')..."
+          HTTP_CODE=$(curl -sS -L -H "Accept: application/json" -o /tmp/health.json -w "%{http_code}" --max-time 45 --retry 2 --retry-delay 5 "${HEALTHCHECK_URL}")
           echo "HTTP $HTTP_CODE"
           cat /tmp/health.json || true
           echo ""
-          if [ "$HTTP_CODE" -lt 200 ] || [ "$HTTP_CODE" -ge 400 ]; then
-            echo "Servidor respondeu com status inesperado: $HTTP_CODE"
+          if [ "$HTTP_CODE" -ne 200 ]; then
+            echo "Servidor respondeu com HTTP inesperado: $HTTP_CODE"
             exit 1
           fi
+          node -e '
+            const fs = require("fs");
+            const data = JSON.parse(fs.readFileSync("/tmp/health.json", "utf8"));
+            if (data.status !== "ok") {
+              console.error("Health payload invalido:", data);
+              process.exit(1);
+            }
+            console.log(`Health OK | storage=${data.storageType} | users=${data.users} | servers=${data.servers}`);
+          '

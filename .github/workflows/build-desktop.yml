@@ -30,10 +30,10 @@ jobs:
         with:
           workspaces: './src-tauri -> target'
 
-      - name: Run server automated tests
+      - name: Run release audit & automated test suite
         run: |
           npm ci
-          npm test
+          npm run audit:release
 
       - name: Build Ricardinho Speak Desktop Installer (.exe / .msi)
         shell: pwsh
@@ -63,20 +63,43 @@ jobs:
           # Copia o executável principal já compilado pelo Tauri
           Copy-Item "src-tauri\target\release\open-speak-desktop.exe" "$stage\open-speak-desktop.exe"
 
-          # Copia os assets visuais nas dimensões oficiais da Microsoft Store
-          Copy-Item "src-tauri\msix\Assets\*.png" "$stage\Assets\"
+          # Copia APENAS os assets oficiais referenciados pelo pacote MSIX (ignora PNGs de marketing locais)
+          $requiredAssets = @(
+            "StoreLogo.png",
+            "Square44x44Logo.png",
+            "Square44x44Logo.targetsize-48_altform-unplated.png",
+            "Square44x44Logo.targetsize-256_altform-unplated.png",
+            "Square71x71Logo.png",
+            "Square150x150Logo.png",
+            "Square310x310Logo.png",
+            "Wide310x150Logo.png",
+            "SplashScreen.png"
+          )
+          foreach ($asset in $requiredAssets) {
+            $srcPath = Join-Path "src-tauri\msix\Assets" $asset
+            if (-not (Test-Path $srcPath)) {
+              throw "Asset obrigatorio do MSIX ausente: $srcPath"
+            }
+            Copy-Item $srcPath (Join-Path "$stage\Assets" $asset)
+          }
 
-          # Copia o AppxManifest.xml sincronizando APENAS o Version de <Identity> (sem tocar em MinVersion!)
-          $manifest = Get-Content "src-tauri\msix\AppxManifest.xml" -Raw -Encoding UTF8
-          $manifest = $manifest -replace '(?<![A-Za-z])Version="[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+"', "Version=`"$msixVer`""
-          [xml]$checkXml = $manifest
-          if ($checkXml.Package.Identity.Version -ne $msixVer) {
-            throw "Versao do Identity invalida no AppxManifest.xml: $($checkXml.Package.Identity.Version)"
+          # Sincroniza via XML DOM APENAS o Version de <Identity> (nunca toca em MinVersion!)
+          $manifestPath = Join-Path (Get-Location) "src-tauri\msix\AppxManifest.xml"
+          [xml]$manifestXml = Get-Content $manifestPath -Raw -Encoding UTF8
+          $manifestXml.Package.Identity.Version = $msixVer
+          if ($manifestXml.Package.Identity.Version -ne $msixVer) {
+            throw "Versao do Identity invalida no AppxManifest.xml: $($manifestXml.Package.Identity.Version)"
           }
-          if ($checkXml.Package.Dependencies.TargetDeviceFamily.MinVersion -ne "10.0.19041.0") {
-            throw "MinVersion incorreta no AppxManifest.xml: $($checkXml.Package.Dependencies.TargetDeviceFamily.MinVersion)"
+          if ($manifestXml.Package.Dependencies.TargetDeviceFamily.MinVersion -ne "10.0.19041.0") {
+            throw "MinVersion incorreta no AppxManifest.xml: $($manifestXml.Package.Dependencies.TargetDeviceFamily.MinVersion)"
           }
-          [System.IO.File]::WriteAllText((Join-Path (Get-Location) "$stage\AppxManifest.xml"), $manifest, (New-Object System.Text.UTF8Encoding($false)))
+          $outManifestPath = Join-Path (Get-Location) "$stage\AppxManifest.xml"
+          $settings = New-Object System.Xml.XmlWriterSettings
+          $settings.Encoding = New-Object System.Text.UTF8Encoding($false)
+          $settings.Indent = $true
+          $writer = [System.Xml.XmlWriter]::Create($outManifestPath, $settings)
+          $manifestXml.Save($writer)
+          $writer.Close()
 
           # Localiza o makeappx.exe mais recente do Windows SDK
           $makeAppx = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\makeappx.exe" |
@@ -94,22 +117,30 @@ jobs:
           Write-Host "MSIX gerado com sucesso: $outMsix ($msixVer)"
 
       - name: Prepare direct installer & updater manifest (latest.json)
+        id: release_meta
         shell: pwsh
         env:
-          TAG_NAME: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('v1.4.0-build-{0}', github.run_number) }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_RUN_NUMBER: ${{ github.run_number }}
           REPO_SLUG: ${{ github.repository }}
         run: |
+          $pkg = Get-Content "src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json
+          $tagName = if ($env:GITHUB_REF -like "refs/tags/*") { $env:GITHUB_REF_NAME } else { "v$($pkg.version)-build-$($env:GITHUB_RUN_NUMBER)" }
+          "tag_name=$tagName" >> $env:GITHUB_OUTPUT
+
           New-Item -ItemType Directory -Force -Path release-assets | Out-Null
           $nsis = Get-ChildItem "src-tauri/target/release/bundle/nsis/*.exe" | Select-Object -First 1
           $nsisSig = Get-ChildItem "src-tauri/target/release/bundle/nsis/*.exe.sig" -ErrorAction SilentlyContinue | Select-Object -First 1
           $msi  = Get-ChildItem "src-tauri/target/release/bundle/msi/*.msi" | Select-Object -First 1
 
-          if ($nsis) { Copy-Item $nsis.FullName "release-assets/Ricardinho-Speak-Installer.exe" }
-          if ($msi)  { Copy-Item $msi.FullName  "release-assets/Ricardinho-Speak-Installer.msi" }
+          if (-not $nsis) { throw "Instalador NSIS (.exe) nao encontrado!" }
+          if (-not $msi)  { throw "Instalador MSI (.msi) nao encontrado!" }
+          Copy-Item $nsis.FullName "release-assets/Ricardinho-Speak-Installer.exe"
+          Copy-Item $msi.FullName  "release-assets/Ricardinho-Speak-Installer.msi"
 
           if ($nsisSig) {
             Copy-Item $nsisSig.FullName "release-assets/Ricardinho-Speak-Installer.exe.sig"
-            $pkg = Get-Content "src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json
             $sig = (Get-Content $nsisSig.FullName -Raw).Trim()
             $manifest = @{
               version = $pkg.version
@@ -118,7 +149,7 @@ jobs:
               platforms = @{
                 "windows-x86_64" = @{
                   signature = $sig
-                  url = "https://github.com/$($env:REPO_SLUG)/releases/download/$($env:TAG_NAME)/Ricardinho-Speak-Installer.exe"
+                  url = "https://github.com/$($env:REPO_SLUG)/releases/download/$tagName/Ricardinho-Speak-Installer.exe"
                 }
               }
             } | ConvertTo-Json -Depth 5
@@ -130,8 +161,8 @@ jobs:
       - name: Publish GitHub Release (direct installer + auto-updater manifest)
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('v1.4.0-build-{0}', github.run_number) }}
-          name: Ricardinho Speak Desktop (${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('v2.9.0-build-{0}', github.run_number) }})
+          tag_name: ${{ steps.release_meta.outputs.tag_name }}
+          name: Ricardinho Speak Desktop (${{ steps.release_meta.outputs.tag_name }})
           body: |
             ## Ricardinho Speak — Instalador para Windows
             Baixe **`Ricardinho-Speak-Installer.exe`** abaixo e execute para instalar o Ricardinho Speak no seu PC.

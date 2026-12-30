@@ -78,109 +78,119 @@ export class AudioEngine {
     this.latestLevelPercent = 0;
     this.micWanted = false;
     this.analyserData = null;
+    this._ctxInitPromise = null;
   }
 
   async ensureContext() {
-    if (!this.ctx) {
-      const AudioCtx = window.AudioContext || window.webkitAudioContext;
-      try {
-        this.ctx = new AudioCtx({ sampleRate: 48000, latencyHint: 'interactive' });
-      } catch {
-        this.ctx = new AudioCtx({ latencyHint: 'interactive' });
-      }
-
-      // Cadeia anti-batida: 2x High-Pass 95Hz (24dB/oitava) elimina batidas na mesa e vibração do braço do mic
-      this.hpFilter1 = this.ctx.createBiquadFilter();
-      this.hpFilter1.type = 'highpass';
-      this.hpFilter1.frequency.value = 95;
-      this.hpFilter1.Q.value = 0.707;
-
-      this.hpFilter2 = this.ctx.createBiquadFilter();
-      this.hpFilter2.type = 'highpass';
-      this.hpFilter2.frequency.value = 95;
-      this.hpFilter2.Q.value = 0.707;
-
-      // Low-pass suave para cortar chiado ultrassônico de placas de áudio baratas
-      this.lpFilter = this.ctx.createBiquadFilter();
-      this.lpFilter.type = 'lowpass';
-      this.lpFilter.frequency.value = 14500;
-      this.lpFilter.Q.value = 0.707;
-
-      // Limitador / Compressor suave apenas para evitar estouro em batidas muito fortes ou gritos
-      this.limiter = this.ctx.createDynamicsCompressor();
-      this.limiter.threshold.value = -6;
-      this.limiter.knee.value = 18;
-      this.limiter.ratio.value = 6;
-      this.limiter.attack.value = 0.004;
-      this.limiter.release.value = 0.16;
-
-      this.analyser = this.ctx.createAnalyser();
-      this.analyser.fftSize = 512;
-      this.analyser.smoothingTimeConstant = 0.45;
-      this.analyserData = new Uint8Array(this.analyser.fftSize);
-
-      this.txGate = this.ctx.createGain();
-      this.txGate.gain.value = 0;
-
-      this.outboundDestination = this.ctx.createMediaStreamDestination();
-      this.txGate.connect(this.outboundDestination);
-
-      this.loopbackGain = this.ctx.createGain();
-      this.loopbackGain.gain.value = 0;
-      this.txGate.connect(this.loopbackGain);
-      this.loopbackGain.connect(this.ctx.destination);
-
-      this.masterOutputGain = this.ctx.createGain();
-      this.masterOutputGain.gain.value = this.deafened || this.channelDeafened ? 0 : this.masterVolume;
-      this.masterOutputGain.connect(this.ctx.destination);
-
-      this.remoteVoiceAnalyser = this.ctx.createAnalyser();
-      this.remoteVoiceAnalyser.fftSize = 256;
-      this.remoteVoiceAnalyser.smoothingTimeConstant = 0.2;
-      this.remoteVoiceData = new Float32Array(this.remoteVoiceAnalyser.fftSize);
-      this.masterOutputGain.connect(this.remoteVoiceAnalyser);
-
-      // Keepalive inaudível (-120 dB) para impedir o navegador de suspender/congelar a aba em segundo plano
-      this.keepaliveOsc = this.ctx.createOscillator();
-      this.keepaliveOsc.frequency.value = 20;
-      this.keepaliveGain = this.ctx.createGain();
-      this.keepaliveGain.gain.value = 0.000001;
-      this.keepaliveOsc.connect(this.keepaliveGain);
-      this.keepaliveGain.connect(this.ctx.destination);
-      this.keepaliveOsc.start();
-
-      // Recupera automaticamente caso WhatsApp/chamada/Bluetooth interrompa o foco de áudio
-      this.ctx.onstatechange = () => {
-        if (!this.ctx) return;
-        if (this.ctx.state === 'running') {
-          this.stopResumeRetry();
-          this.onAudioInterrupted(false);
-          this.resumeRemoteElements();
-          if (this.needsRebuildOnWake) {
-            this.needsRebuildOnWake = false;
-            this.rebuildAudioContext();
-          } else {
-            this.checkMicHealth();
-          }
-        } else if (this.ctx.state === 'suspended' || this.ctx.state === 'interrupted') {
-          this.needsRebuildOnWake = true;
-          this.onAudioInterrupted(true);
-          this.scheduleResumeRetry();
+    if (this._ctxInitPromise) {
+      await this._ctxInitPromise;
+    } else if (!this.ctx) {
+      this._ctxInitPromise = (async () => {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        try {
+          this.ctx = new AudioCtx({ sampleRate: 48000, latencyHint: 'interactive' });
+        } catch {
+          this.ctx = new AudioCtx({ latencyHint: 'interactive' });
         }
-      };
 
-      this.startStallWatchdog();
-      await this.initDenoiserWorklet();
-      this.wireProcessingChain();
+        // Cadeia anti-batida: 2x High-Pass 95Hz (24dB/oitava) elimina batidas na mesa e vibração do braço do mic
+        this.hpFilter1 = this.ctx.createBiquadFilter();
+        this.hpFilter1.type = 'highpass';
+        this.hpFilter1.frequency.value = 95;
+        this.hpFilter1.Q.value = 0.707;
 
-      if (this.outputDeviceId && this.outputDeviceId !== 'default') {
-        await this.applyOutputDevice(this.outputDeviceId);
+        this.hpFilter2 = this.ctx.createBiquadFilter();
+        this.hpFilter2.type = 'highpass';
+        this.hpFilter2.frequency.value = 95;
+        this.hpFilter2.Q.value = 0.707;
+
+        // Low-pass suave para cortar chiado ultrassônico de placas de áudio baratas
+        this.lpFilter = this.ctx.createBiquadFilter();
+        this.lpFilter.type = 'lowpass';
+        this.lpFilter.frequency.value = 14500;
+        this.lpFilter.Q.value = 0.707;
+
+        // Limitador / Compressor suave apenas para evitar estouro em batidas muito fortes ou gritos
+        this.limiter = this.ctx.createDynamicsCompressor();
+        this.limiter.threshold.value = -6;
+        this.limiter.knee.value = 18;
+        this.limiter.ratio.value = 6;
+        this.limiter.attack.value = 0.004;
+        this.limiter.release.value = 0.16;
+
+        this.analyser = this.ctx.createAnalyser();
+        this.analyser.fftSize = 512;
+        this.analyser.smoothingTimeConstant = 0.45;
+        this.analyserData = new Uint8Array(this.analyser.fftSize);
+
+        this.txGate = this.ctx.createGain();
+        this.txGate.gain.value = 0;
+
+        this.outboundDestination = this.ctx.createMediaStreamDestination();
+        this.txGate.connect(this.outboundDestination);
+
+        this.loopbackGain = this.ctx.createGain();
+        this.loopbackGain.gain.value = this.micTesting ? 0.9 : 0;
+        this.txGate.connect(this.loopbackGain);
+        this.loopbackGain.connect(this.ctx.destination);
+
+        this.masterOutputGain = this.ctx.createGain();
+        this.masterOutputGain.gain.value = this.deafened || this.channelDeafened ? 0 : this.masterVolume;
+        this.masterOutputGain.connect(this.ctx.destination);
+
+        this.remoteVoiceAnalyser = this.ctx.createAnalyser();
+        this.remoteVoiceAnalyser.fftSize = 256;
+        this.remoteVoiceAnalyser.smoothingTimeConstant = 0.2;
+        this.remoteVoiceData = new Float32Array(this.remoteVoiceAnalyser.fftSize);
+        this.masterOutputGain.connect(this.remoteVoiceAnalyser);
+
+        // Keepalive inaudível (-120 dB) para impedir o navegador de suspender/congelar a aba em segundo plano
+        this.keepaliveOsc = this.ctx.createOscillator();
+        this.keepaliveOsc.frequency.value = 20;
+        this.keepaliveGain = this.ctx.createGain();
+        this.keepaliveGain.gain.value = 0.000001;
+        this.keepaliveOsc.connect(this.keepaliveGain);
+        this.keepaliveGain.connect(this.ctx.destination);
+        this.keepaliveOsc.start();
+
+        // Recupera automaticamente caso WhatsApp/chamada/Bluetooth interrompa o foco de áudio
+        this.ctx.onstatechange = () => {
+          if (!this.ctx) return;
+          if (this.ctx.state === 'running') {
+            this.stopResumeRetry();
+            this.onAudioInterrupted(false);
+            this.resumeRemoteElements();
+            if (this.needsRebuildOnWake) {
+              this.needsRebuildOnWake = false;
+              this.rebuildAudioContext();
+            } else {
+              this.checkMicHealth();
+            }
+          } else if (this.ctx.state === 'suspended' || this.ctx.state === 'interrupted') {
+            this.needsRebuildOnWake = true;
+            this.onAudioInterrupted(true);
+            this.scheduleResumeRetry();
+          }
+        };
+
+        this.startStallWatchdog();
+        await this.initDenoiserWorklet();
+        this.wireProcessingChain();
+
+        if (this.outputDeviceId && this.outputDeviceId !== 'default') {
+          await this.applyOutputDevice(this.outputDeviceId);
+        }
+
+        this.startMeterLoop();
+      })();
+      try {
+        await this._ctxInitPromise;
+      } finally {
+        this._ctxInitPromise = null;
       }
-
-      this.startMeterLoop();
     }
 
-    if (this.ctx.state === 'suspended') {
+    if (this.ctx && this.ctx.state === 'suspended') {
       await Promise.race([
         this.ctx.resume().catch(() => {}),
         new Promise((r) => setTimeout(r, 250))
@@ -485,14 +495,18 @@ export class AudioEngine {
         this.detachRemoteStream(peerId);
       }
 
-      this.stopRawMic();
+      this.stopRawMic({ keepWanted: true });
       try {
         this.keepaliveOsc?.stop();
       } catch {}
 
       const oldCtx = this.ctx;
       this.ctx = null;
+      this._ctxInitPromise = null;
       this.workletLoaded = false;
+      if (this.denoiserNode?.port) {
+        this.denoiserNode.port.onmessage = null;
+      }
       this.denoiserNode = null;
       this.hpFilter1 = null;
       this.hpFilter2 = null;
@@ -561,7 +575,7 @@ export class AudioEngine {
     return true;
   }
 
-  stopRawMic() {
+  stopRawMic({ keepWanted = false } = {}) {
     if (this.micSource) {
       try {
         this.micSource.disconnect();
@@ -573,6 +587,17 @@ export class AudioEngine {
         track.stop();
       }
       this.rawMicStream = null;
+    }
+    this.micAvailable = false;
+    if (!keepWanted) {
+      this.micWanted = false;
+    }
+    if (this.speaking) {
+      this.speaking = false;
+      this.onSpeakingChange(false);
+    }
+    if (this.txGate && this.ctx) {
+      this.txGate.gain.setTargetAtTime(0, this.ctx.currentTime, 0.015);
     }
   }
 
@@ -794,6 +819,10 @@ export class AudioEngine {
     try {
       entry.source?.disconnect();
       entry.gainNode?.disconnect();
+    } catch {}
+    entry.audioEl.onpause = null;
+    try {
+      entry.audioEl.pause();
     } catch {}
     entry.audioEl.srcObject = null;
     this.remotePeers.delete(peerId);
@@ -1070,8 +1099,30 @@ export class AudioEngine {
       this.keepaliveOsc?.stop();
     } catch {}
     this.stopRawMic();
+    if (this.currentTtsAudio) {
+      try {
+        this.currentTtsAudio.pause();
+      } catch {}
+      this.currentTtsAudio = null;
+    }
+    for (const url of this.ttsBlobCache.values()) {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {}
+    }
+    this.ttsBlobCache.clear();
+    if (this.denoiserNode?.port) {
+      this.denoiserNode.port.onmessage = null;
+    }
     for (const peerId of Array.from(this.remotePeers.keys())) {
       this.detachRemoteStream(peerId);
+    }
+    if (this.ctx) {
+      const oldCtx = this.ctx;
+      this.ctx = null;
+      this._ctxInitPromise = null;
+      oldCtx.onstatechange = null;
+      oldCtx.close().catch(() => {});
     }
   }
 }

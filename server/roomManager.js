@@ -298,6 +298,8 @@ export class RoomManager {
     const validRole = typeof role === 'string' && role.trim() ? role.trim() : 'user';
     const validClientType = clientType === 'desktop' ? 'desktop' : 'web';
     const cleanInstanceId = typeof clientInstanceId === 'string' ? clientInstanceId.trim().slice(0, 64) : '';
+    const resolvedRoleName = roleName || (validRole === 'admin' ? 'Admin' : validRole === 'mod' ? 'Moderador' : 'Usuário');
+    const resolvedRoleColor = roleColor || (validRole === 'admin' ? '#f59e0b' : validRole === 'mod' ? '#38bdf8' : '');
     const user = {
       id,
       username: username || nickname,
@@ -310,8 +312,11 @@ export class RoomManager {
       serverId: sid, // servidor sendo visualizado atualmente
       voiceServerId: targetChannelId ? sid : null, // servidor onde está conectado em voz (ou null)
       role: validRole,
-      roleName: roleName || (validRole === 'admin' ? 'Admin' : validRole === 'mod' ? 'Moderador' : 'Usuário'),
-      roleColor: roleColor || (validRole === 'admin' ? '#f59e0b' : validRole === 'mod' ? '#38bdf8' : ''),
+      roleName: resolvedRoleName,
+      roleColor: resolvedRoleColor,
+      voiceRole: targetChannelId ? validRole : null,
+      voiceRoleName: targetChannelId ? resolvedRoleName : '',
+      voiceRoleColor: targetChannelId ? resolvedRoleColor : '',
       permissions: permissions || null,
       channelId: targetChannelId,
       muted: false,
@@ -395,7 +400,11 @@ export class RoomManager {
       }
 
       if (explicitChannelId) {
+        const nextRole = typeof role === 'string' && role.trim() ? role.trim() : 'user';
         user.voiceServerId = sid;
+        user.voiceRole = nextRole;
+        user.voiceRoleName = roleName || (nextRole === 'admin' ? 'Admin' : nextRole === 'mod' ? 'Moderador' : 'Usuário');
+        user.voiceRoleColor = roleColor || (nextRole === 'admin' ? '#f59e0b' : nextRole === 'mod' ? '#38bdf8' : '');
         user.channelId = explicitChannelId;
         user.serverMuted = false;
         user.speaking = false;
@@ -406,6 +415,9 @@ export class RoomManager {
         voiceChanged = true;
       } else {
         user.voiceServerId = null;
+        user.voiceRole = null;
+        user.voiceRoleName = '';
+        user.voiceRoleColor = '';
         user.channelId = null;
         user.serverMuted = false;
         user.speaking = false;
@@ -535,6 +547,9 @@ export class RoomManager {
 
     user.channelId = null;
     user.voiceServerId = null;
+    user.voiceRole = null;
+    user.voiceRoleName = '';
+    user.voiceRoleColor = '';
     user.serverMuted = false;
     user.speaking = false;
     user.screenShare = null;
@@ -793,7 +808,12 @@ export class RoomManager {
     return { ok: true, updatedChannels: updatedRaw };
   }
 
-  joinChannel(userId, targetChannelId, password = '', { bypassPassword = false, allowedServerId = null } = {}) {
+  joinChannel(
+    userId,
+    targetChannelId,
+    password = '',
+    { bypassPassword = false, allowedServerId = null, voiceRole = null, voiceRoleName = '', voiceRoleColor = '' } = {}
+  ) {
     const user = this.users.get(userId);
     if (!user) {
       return { ok: false, code: 'USER_NOT_FOUND', error: 'Usuário não conectado.' };
@@ -858,6 +878,15 @@ export class RoomManager {
       user.serverMuted = false;
     }
     user.voiceServerId = targetChannel.serverId;
+    if (voiceRole) {
+      user.voiceRole = voiceRole;
+      user.voiceRoleName = voiceRoleName || (voiceRole === 'admin' ? 'Admin' : voiceRole === 'mod' ? 'Moderador' : 'Usuário');
+      user.voiceRoleColor = voiceRoleColor || (voiceRole === 'admin' ? '#f59e0b' : voiceRole === 'mod' ? '#38bdf8' : '');
+    } else if (targetChannel.serverId === user.serverId) {
+      user.voiceRole = user.role;
+      user.voiceRoleName = user.roleName;
+      user.voiceRoleColor = user.roleColor;
+    }
     user.channelId = targetChannelId;
     user.speaking = false;
     const hadScreenShare = Boolean(user.screenShare?.active);
@@ -937,15 +966,24 @@ export class RoomManager {
     return this.serializeUser(user);
   }
 
-  setUserRole(userId, role, permissions = null, roleName = '', roleColor = '') {
+  setUserRole(userId, role, permissions = null, roleName = '', roleColor = '', { serverId = null } = {}) {
     const user = this.users.get(userId);
     if (!user) return null;
     const validRole = typeof role === 'string' && role.trim() ? role.trim() : 'user';
-    user.role = validRole;
-    user.roleName = roleName || (validRole === 'admin' ? 'Admin' : validRole === 'mod' ? 'Moderador' : 'Usuário');
-    user.roleColor = roleColor || (validRole === 'admin' ? '#f59e0b' : validRole === 'mod' ? '#38bdf8' : '');
-    if (permissions !== null) {
-      user.permissions = permissions;
+    const nextRoleName = roleName || (validRole === 'admin' ? 'Admin' : validRole === 'mod' ? 'Moderador' : 'Usuário');
+    const nextRoleColor = roleColor || (validRole === 'admin' ? '#f59e0b' : validRole === 'mod' ? '#38bdf8' : '');
+    if (!serverId || user.serverId === serverId) {
+      user.role = validRole;
+      user.roleName = nextRoleName;
+      user.roleColor = nextRoleColor;
+      if (permissions !== null) {
+        user.permissions = permissions;
+      }
+    }
+    if (user.voiceServerId && (!serverId || user.voiceServerId === serverId)) {
+      user.voiceRole = validRole;
+      user.voiceRoleName = nextRoleName;
+      user.voiceRoleColor = nextRoleColor;
     }
     return this.serializeUser(user);
   }
@@ -1058,12 +1096,17 @@ export class RoomManager {
 
     const fallbackChannelId = fallbackChannel?.id || null;
     const movedUserIds = Array.from(channel.users);
+    const stoppedScreenShareUserIds = [];
 
     for (const uid of movedUserIds) {
       const user = this.users.get(uid);
       if (user && fallbackChannel) {
+        if (user.screenShare?.active) {
+          stoppedScreenShareUserIds.push(uid);
+        }
         user.channelId = fallbackChannelId;
         user.speaking = false;
+        user.screenShare = null;
         user.afkSince = !fallbackChannel.isAfk && (user.muted || user.deafened) ? Date.now() : null;
         fallbackChannel.users.add(uid);
       }
@@ -1091,7 +1134,8 @@ export class RoomManager {
       fallbackChannelName: fallbackChannel?.name || 'Lobby',
       fallbackChannelMuted: Boolean(fallbackChannel?.mutedRoom || fallbackChannel?.isAfk),
       fallbackChannelAfk: Boolean(fallbackChannel?.isAfk),
-      movedUserIds
+      movedUserIds,
+      stoppedScreenShareUserIds
     };
   }
 
@@ -1204,7 +1248,16 @@ export class RoomManager {
     return user ? this.serializeUser(user) : null;
   }
 
-  serializeUser(user) {
+  serializeUser(user, { forVoiceChannel = false } = {}) {
+    const effectiveRole = forVoiceChannel && user.voiceRole ? user.voiceRole : user.role;
+    const effectiveRoleName =
+      forVoiceChannel && user.voiceRole
+        ? user.voiceRoleName || (effectiveRole === 'admin' ? 'Admin' : effectiveRole === 'mod' ? 'Moderador' : 'Usuário')
+        : user.roleName || (effectiveRole === 'admin' ? 'Admin' : effectiveRole === 'mod' ? 'Moderador' : 'Usuário');
+    const effectiveRoleColor =
+      forVoiceChannel && user.voiceRole
+        ? user.voiceRoleColor || (effectiveRole === 'admin' ? '#f59e0b' : effectiveRole === 'mod' ? '#38bdf8' : '')
+        : user.roleColor || (effectiveRole === 'admin' ? '#f59e0b' : effectiveRole === 'mod' ? '#38bdf8' : '');
     return {
       id: user.id,
       username: user.username || user.nickname,
@@ -1214,9 +1267,9 @@ export class RoomManager {
       joinedAt: user.joinedAt || Date.now(),
       serverId: user.serverId || null,
       voiceServerId: user.voiceServerId || null,
-      role: user.role,
-      roleName: user.roleName || (user.role === 'admin' ? 'Admin' : user.role === 'mod' ? 'Moderador' : 'Usuário'),
-      roleColor: user.roleColor || (user.role === 'admin' ? '#f59e0b' : user.role === 'mod' ? '#38bdf8' : ''),
+      role: effectiveRole,
+      roleName: effectiveRoleName,
+      roleColor: effectiveRoleColor,
       permissions: user.permissions || null,
       channelId: user.channelId,
       muted: user.muted,
@@ -1232,7 +1285,7 @@ export class RoomManager {
     const users = [];
     for (const uid of channel.users) {
       const u = this.users.get(uid);
-      if (u) users.push(this.serializeUser(u));
+      if (u) users.push(this.serializeUser(u, { forVoiceChannel: true }));
     }
     return {
       id: channel.id,

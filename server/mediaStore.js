@@ -53,11 +53,27 @@ export class MediaStore {
         const full = path.join(this.dirPath, name);
         try {
           const stat = fs.statSync(full);
-          if (stat.isFile() && now - stat.mtimeMs > this.ttlMs) {
+          if (!stat.isFile()) continue;
+          // Mensagens de chat ficam em memória; arquivos antigos no disco não têm índice ativo após restart
+          if (now - stat.mtimeMs > this.ttlMs) {
             fs.unlinkSync(full);
+          } else {
+            const orphanId = `orphan-${crypto.randomBytes(6).toString('hex')}`;
+            this.items.set(orphanId, {
+              id: orphanId,
+              filePath: full,
+              kind: 'image',
+              mime: 'application/octet-stream',
+              filename: name,
+              size: stat.size,
+              createdAt: stat.mtimeMs,
+              expiresAt: stat.mtimeMs + this.ttlMs
+            });
+            this.totalBytes += stat.size;
           }
         } catch {}
       }
+      this.enforceStorageCap();
     } catch {}
   }
 
@@ -120,7 +136,12 @@ export class MediaStore {
           fail(413, 'FILE_TOO_LARGE', `Arquivo muito grande. Limite: ${limitMb} MB.`);
           return;
         }
-        writeStream.write(chunk);
+        if (!writeStream.write(chunk)) {
+          req.pause();
+          writeStream.once('drain', () => {
+            if (!settled) req.resume();
+          });
+        }
       });
 
       req.on('aborted', () => fail(400, 'UPLOAD_ABORTED', 'Upload cancelado.'));

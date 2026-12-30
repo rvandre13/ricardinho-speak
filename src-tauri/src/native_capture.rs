@@ -7,7 +7,12 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
 };
-use tauri::ipc::{Channel, InvokeResponseBody};
+use tauri::{
+    ipc::{Channel, InvokeResponseBody},
+    AppHandle,
+};
+#[cfg(target_os = "windows")]
+use tauri::Emitter;
 
 #[derive(Clone, Serialize)]
 pub struct CaptureStartResult {
@@ -282,8 +287,11 @@ pub struct CaptureQualityConfig {
 }
 
 pub struct ActiveCaptureSession {
-    pub stop_flag: Arc<AtomicBool>,
+    pub video_stop: Arc<AtomicBool>,
+    pub audio_stop: Arc<AtomicBool>,
     pub quality: Arc<Mutex<CaptureQualityConfig>>,
+    pub video_thread: Option<std::thread::JoinHandle<()>>,
+    pub audio_thread: Option<std::thread::JoinHandle<()>>,
 }
 
 #[derive(Default)]
@@ -291,9 +299,19 @@ pub struct NativeCaptureState(pub Mutex<Option<ActiveCaptureSession>>);
 
 impl NativeCaptureState {
     pub fn stop_active(&self) {
-        if let Ok(mut guard) = self.0.lock() {
-            if let Some(session) = guard.take() {
-                session.stop_flag.store(true, Ordering::Relaxed);
+        let old_session = if let Ok(mut guard) = self.0.lock() {
+            guard.take()
+        } else {
+            None
+        };
+        if let Some(mut session) = old_session {
+            session.video_stop.store(true, Ordering::Relaxed);
+            session.audio_stop.store(true, Ordering::Relaxed);
+            if let Some(handle) = session.video_thread.take() {
+                let _ = handle.join();
+            }
+            if let Some(handle) = session.audio_thread.take() {
+                let _ = handle.join();
             }
         }
     }
@@ -316,9 +334,17 @@ impl NativeCaptureState {
 /// Redimensionamento rápido RGBA mantendo a proporção dentro de (max_w, max_h),
 /// garantindo dimensões pares (exigência ideal de encoders H.264/VP9).
 #[cfg(target_os = "windows")]
-fn resize_rgba_fit(src: &[u8], src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (Vec<u8>, u32, u32) {
+fn resize_rgba_fit_into(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    max_w: u32,
+    max_h: u32,
+    dst: &mut Vec<u8>,
+) -> (u32, u32) {
     if src_w == 0 || src_h == 0 || src.len() < (src_w as usize * src_h as usize * 4) {
-        return (Vec::new(), 0, 0);
+        dst.clear();
+        return (0, 0);
     }
 
     let scale = (max_w as f64 / src_w as f64)
@@ -338,10 +364,13 @@ fn resize_rgba_fit(src: &[u8], src_w: u32, src_h: u32, max_w: u32, max_h: u32) -
 
     if dst_w == src_w && dst_h == src_h {
         let len = (src_w as usize) * (src_h as usize) * 4;
-        return (src[..len].to_vec(), src_w, src_h);
+        dst.clear();
+        dst.extend_from_slice(&src[..len]);
+        return (src_w, src_h);
     }
 
-    let mut dst = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
+    let needed = (dst_w as usize) * (dst_h as usize) * 4;
+    dst.resize(needed, 0);
     let x_ratio = ((src_w as u64) << 16) / (dst_w as u64);
     let y_ratio = ((src_h as u64) << 16) / (dst_h as u64);
     let src_stride = (src_w as usize) * 4;
@@ -362,19 +391,39 @@ fn resize_rgba_fit(src: &[u8], src_w: u32, src_h: u32, max_w: u32, max_h: u32) -
         }
     }
 
-    (dst, dst_w, dst_h)
+    (dst_w, dst_h)
+}
+
+#[cfg(target_os = "windows")]
+fn resize_rgba_fit(src: &[u8], src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (Vec<u8>, u32, u32) {
+    let mut dst = Vec::new();
+    let (w, h) = resize_rgba_fit_into(src, src_w, src_h, max_w, max_h, &mut dst);
+    (dst, w, h)
+}
+
+#[cfg(target_os = "windows")]
+fn encode_rgba_jpeg_into(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    quality: u8,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    if width == 0 || height == 0 || width > u16::MAX as u32 || height > u16::MAX as u32 {
+        return Err("Dimensões inválidas para codificação JPEG.".to_string());
+    }
+    out.clear();
+    let encoder = jpeg_encoder::Encoder::new(out, quality);
+    encoder
+        .encode(rgba, width as u16, height as u16, jpeg_encoder::ColorType::Rgba)
+        .map_err(|e| format!("Falha ao codificar JPEG: {:?}", e))?;
+    Ok(())
 }
 
 #[cfg(target_os = "windows")]
 fn encode_rgba_jpeg(rgba: &[u8], width: u32, height: u32, quality: u8) -> Result<Vec<u8>, String> {
-    if width == 0 || height == 0 || width > u16::MAX as u32 || height > u16::MAX as u32 {
-        return Err("Dimensões inválidas para codificação JPEG.".to_string());
-    }
     let mut out = Vec::with_capacity(64 * 1024);
-    let encoder = jpeg_encoder::Encoder::new(&mut out, quality);
-    encoder
-        .encode(rgba, width as u16, height as u16, jpeg_encoder::ColorType::Rgba)
-        .map_err(|e| format!("Falha ao codificar JPEG: {:?}", e))?;
+    encode_rgba_jpeg_into(rgba, width, height, quality, &mut out)?;
     Ok(out)
 }
 
@@ -585,16 +634,17 @@ fn run_wasapi_loopback_thread(
     let block_align: usize = 2 * 4; // stereo * f32 (8 bytes por frame)
     let mut raw_buf = vec![0u8; 4096 * block_align];
     let mut last_recheck = Instant::now();
+    let mut recheck_interval_ms: u64 = 1500;
 
     while !stop_flag.load(Ordering::Relaxed) {
         // Se estamos em modo "excluir call" (Tela Inteira) e o AudioService do WebView2 ainda não tinha
-        // sessão ativa quando a live começou, monitora até encontrar o PID exato da sessão de voz e
-        // reconecta o filtro WASAPI nele automaticamente (elimina eco mesmo se alguém falar depois).
+        // sessão ativa quando a live começou, monitora com backoff exponencial (1.5s -> 10s) até travar no PID exato.
         if !current_include
             && !locked_to_active_session
-            && last_recheck.elapsed() >= Duration::from_millis(1500)
+            && last_recheck.elapsed() >= Duration::from_millis(recheck_interval_ms)
         {
             last_recheck = Instant::now();
+            recheck_interval_ms = (recheck_interval_ms * 2).min(10_000);
             let procs = snapshot_windows_processes();
             let self_tree = collect_descendant_pids(&procs, std::process::id());
             if let Some((active_pid, true)) = find_self_audio_session_pid(&self_tree) {
@@ -658,6 +708,7 @@ fn run_wasapi_loopback_thread(
 
 #[cfg(target_os = "windows")]
 fn run_video_capture_thread(
+    app: AppHandle,
     stop_flag: Arc<AtomicBool>,
     quality: Arc<Mutex<CaptureQualityConfig>>,
     kind: String,
@@ -666,6 +717,9 @@ fn run_video_capture_thread(
 ) {
     use std::time::{Duration, Instant};
     use xcap::{Monitor, Window};
+
+    let mut rgba_buf: Vec<u8> = Vec::new();
+    let mut jpg_buf: Vec<u8> = Vec::with_capacity(96 * 1024);
 
     // Para monitores, tenta primeiro o VideoRecorder (Windows Graphics Capture acelerado por GPU)
     if kind == "monitor" {
@@ -700,19 +754,20 @@ fn run_video_capture_thread(
                                     if frame.raw.is_empty() || frame.width == 0 || frame.height == 0 {
                                         continue;
                                     }
-                                    let (resized, rw, rh) = resize_rgba_fit(
+                                    let (rw, rh) = resize_rgba_fit_into(
                                         &frame.raw,
                                         frame.width,
                                         frame.height,
                                         cfg.width,
                                         cfg.height,
+                                        &mut rgba_buf,
                                     );
-                                    if resized.is_empty() {
+                                    if rgba_buf.is_empty() {
                                         continue;
                                     }
                                     let jpg_q = if cfg.width >= 1920 { 76 } else { 82 };
-                                    if let Ok(jpg) = encode_rgba_jpeg(&resized, rw, rh, jpg_q) {
-                                        if on_video.send(InvokeResponseBody::Raw(jpg)).is_err() {
+                                    if encode_rgba_jpeg_into(&rgba_buf, rw, rh, jpg_q, &mut jpg_buf).is_ok() {
+                                        if on_video.send(InvokeResponseBody::Raw(jpg_buf.clone())).is_err() {
                                             stop_flag.store(true, Ordering::Relaxed);
                                             break;
                                         }
@@ -734,6 +789,7 @@ fn run_video_capture_thread(
     let mut cached_window: Option<Window> = None;
     let mut cached_monitor: Option<Monitor> = None;
     let mut fail_streak: u32 = 0;
+    let mut missing_since: Option<Instant> = None;
 
     while !stop_flag.load(Ordering::Relaxed) {
         let frame_start = Instant::now();
@@ -765,12 +821,19 @@ fn run_video_capture_thread(
 
         if let Some(img) = captured {
             fail_streak = 0;
-            let (resized, rw, rh) =
-                resize_rgba_fit(img.as_raw(), img.width(), img.height(), cfg.width, cfg.height);
-            if !resized.is_empty() {
+            missing_since = None;
+            let (rw, rh) = resize_rgba_fit_into(
+                img.as_raw(),
+                img.width(),
+                img.height(),
+                cfg.width,
+                cfg.height,
+                &mut rgba_buf,
+            );
+            if !rgba_buf.is_empty() {
                 let jpg_q = if cfg.width >= 1920 { 76 } else { 82 };
-                if let Ok(jpg) = encode_rgba_jpeg(&resized, rw, rh, jpg_q) {
-                    if on_video.send(InvokeResponseBody::Raw(jpg)).is_err() {
+                if encode_rgba_jpeg_into(&rgba_buf, rw, rh, jpg_q, &mut jpg_buf).is_ok() {
+                    if on_video.send(InvokeResponseBody::Raw(jpg_buf.clone())).is_err() {
                         stop_flag.store(true, Ordering::Relaxed);
                         break;
                     }
@@ -779,10 +842,25 @@ fn run_video_capture_thread(
         } else {
             fail_streak += 1;
             if fail_streak >= 10 {
-                // Re-procura a janela/monitor caso tenha sido recriada ou restaurada
                 cached_window = None;
                 cached_monitor = None;
                 fail_streak = 0;
+                // Se a janela compartilhada realmente não existe mais no Windows por >2.5s, encerra a live limpamente
+                if kind == "window" {
+                    let still_exists = Window::all()
+                        .ok()
+                        .map(|list| list.into_iter().any(|w| w.id().ok() == Some(source_id)))
+                        .unwrap_or(true);
+                    if !still_exists {
+                        let started = *missing_since.get_or_insert_with(Instant::now);
+                        if started.elapsed() >= Duration::from_millis(2500) {
+                            let _ = app.emit("native-capture-ended", "window-closed");
+                            break;
+                        }
+                    } else {
+                        missing_since = None;
+                    }
+                }
             }
         }
 
@@ -794,7 +872,9 @@ fn run_video_capture_thread(
 }
 
 #[cfg(target_os = "windows")]
+#[allow(clippy::too_many_arguments)]
 pub fn start_capture_session(
+    app: AppHandle,
     state: &NativeCaptureState,
     kind: String,
     source_id: u32,
@@ -808,28 +888,38 @@ pub fn start_capture_session(
 ) -> Result<CaptureStartResult, String> {
     state.stop_active();
 
-    let stop_flag = Arc::new(AtomicBool::new(false));
+    let video_stop = Arc::new(AtomicBool::new(false));
+    let audio_stop = Arc::new(AtomicBool::new(false));
     let quality = Arc::new(Mutex::new(CaptureQualityConfig {
         width: width.clamp(320, 1920),
         height: height.clamp(180, 1080),
         fps: fps.clamp(5, 60),
     }));
 
-    if let Ok(mut guard) = state.0.lock() {
-        *guard = Some(ActiveCaptureSession {
-            stop_flag: Arc::clone(&stop_flag),
-            quality: Arc::clone(&quality),
-        });
-    }
-
-    let video_stop = Arc::clone(&stop_flag);
+    let video_stop_clone = Arc::clone(&video_stop);
     let video_quality = Arc::clone(&quality);
     let kind_for_video = kind.clone();
-    std::thread::spawn(move || {
-        run_video_capture_thread(video_stop, video_quality, kind_for_video, source_id, on_video);
+    let video_handle = std::thread::spawn(move || {
+        run_video_capture_thread(
+            app,
+            video_stop_clone,
+            video_quality,
+            kind_for_video,
+            source_id,
+            on_video,
+        );
     });
 
     if !capture_audio {
+        if let Ok(mut guard) = state.0.lock() {
+            *guard = Some(ActiveCaptureSession {
+                video_stop,
+                audio_stop,
+                quality,
+                video_thread: Some(video_handle),
+                audio_thread: None,
+            });
+        }
         return Ok(CaptureStartResult {
             audio_mode: "none".to_string(),
             audio_label: "Sem áudio".to_string(),
@@ -840,37 +930,57 @@ pub fn start_capture_session(
 
     let procs = snapshot_windows_processes();
     let self_tree = collect_descendant_pids(&procs, std::process::id());
-    let audio_stop = Arc::clone(&stop_flag);
+    let audio_stop_clone = Arc::clone(&audio_stop);
 
-    if kind == "window" && target_pid > 0 && !self_tree.contains(&target_pid) {
+    let (audio_handle, result) = if kind == "window" && target_pid > 0 && !self_tree.contains(&target_pid) {
         let root_pid = resolve_window_root_pid(&procs, target_pid);
-        std::thread::spawn(move || {
-            run_wasapi_loopback_thread(audio_stop, root_pid, true, true, on_audio);
+        let handle = std::thread::spawn(move || {
+            run_wasapi_loopback_thread(audio_stop_clone, root_pid, true, true, on_audio);
         });
-        Ok(CaptureStartResult {
-            audio_mode: "app_isolated".to_string(),
-            audio_label: "Áudio isolado do app".to_string(),
-            target_pid: root_pid,
-            excluded_pid: 0,
-        })
+        (
+            handle,
+            CaptureStartResult {
+                audio_mode: "app_isolated".to_string(),
+                audio_label: "Áudio isolado do app".to_string(),
+                target_pid: root_pid,
+                excluded_pid: 0,
+            },
+        )
     } else {
         // Tela inteira: exclui o PID exato do AudioService do WebView2 (detectado via IAudioSessionManager2)
         // para que as vozes da call do Ricardinho Speak nunca entrem na transmissão.
         let (exclude_pid, locked_active) = resolve_self_audio_exclude_pid(&procs);
-        std::thread::spawn(move || {
-            run_wasapi_loopback_thread(audio_stop, exclude_pid, false, locked_active, on_audio);
+        let handle = std::thread::spawn(move || {
+            run_wasapi_loopback_thread(audio_stop_clone, exclude_pid, false, locked_active, on_audio);
         });
-        Ok(CaptureStartResult {
-            audio_mode: "system_exclude_call".to_string(),
-            audio_label: "Áudio do PC (call excluída)".to_string(),
-            target_pid: 0,
-            excluded_pid: exclude_pid,
-        })
+        (
+            handle,
+            CaptureStartResult {
+                audio_mode: "system_exclude_call".to_string(),
+                audio_label: "Áudio do PC (call excluída)".to_string(),
+                target_pid: 0,
+                excluded_pid: exclude_pid,
+            },
+        )
+    };
+
+    if let Ok(mut guard) = state.0.lock() {
+        *guard = Some(ActiveCaptureSession {
+            video_stop,
+            audio_stop,
+            quality,
+            video_thread: Some(video_handle),
+            audio_thread: Some(audio_handle),
+        });
     }
+
+    Ok(result)
 }
 
 #[cfg(not(target_os = "windows"))]
+#[allow(clippy::too_many_arguments)]
 pub fn start_capture_session(
+    _app: AppHandle,
     _state: &NativeCaptureState,
     _kind: String,
     _source_id: u32,
